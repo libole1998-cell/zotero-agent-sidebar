@@ -1,0 +1,20 @@
+# Local runtime caches, chat history & logs (NEVER commit personal PDFs or chats)
+bridge/cache/
+bridge/history/
+bridge/bridge.log
+bridge/.venv/
+.venv/
+
+# Python artifacts
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Built Zotero plugin packages (upload via GitHub Releases instead)
+*.xpi
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

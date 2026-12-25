@@ -1,0 +1,1004 @@
+"""
+Local Agent Bridge for Zotero Agent Sidebar (v1.0.2).
+Listens strictly on 127.0.0.1:23120 and connects Zotero's right-sidebar plugin
+to officially installed & signed-in local CLIs:
+  - Google Antigravity CLI (`agy`) via persistent `--input-format stream-json` workers
+  - OpenAI Codex CLI (`codex`)
+  - Local Ollama (`http://127.0.0.1:11434`)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import httpx
+import pymupdf as fitz
+import uvicorn
+from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse, StreamingResponse
+from starlette.routing import Route
+
+HOST = "127.0.0.1"
+PORT = 23120
+VERSION = "1.0.4"
+
+BASE_DIR = Path(__file__).resolve().parent
+CACHE_DIR = BASE_DIR / "cache"
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+HISTORY_DIR = BASE_DIR / "history"
+HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+
+OLLAMA_BASE = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+if not OLLAMA_BASE.startswith("http"):
+    OLLAMA_BASE = f"http://{OLLAMA_BASE}"
+
+DEFAULT_AGY_MODEL = "gemini-4-neon-low"
+
+AGY_MODELS = [
+    {"id": "gemini-4-neon-low", "label": "Gemini 4 Neon (极速 · 推荐)"},
+    {"id": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (超快日常)"},
+    {"id": "gemini-4-neon-medium", "label": "Gemini 4 Neon (均衡)"},
+    {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (深度)"},
+    {"id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (极限思考)"},
+    {"id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (均衡)"},
+    {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (旗舰)"},
+]
+
+CODEX_MODELS = [
+    {"id": "default", "label": "Codex 默认模型 (当前登录配置)"},
+]
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+MAX_LIVE_AGY_WORKERS = 3
+
+
+def find_agy_binary() -> str | None:
+    candidates = [
+        Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return shutil.which("agy")
+
+
+def find_codex_binary() -> str | None:
+    for name in ("codex.cmd", "codex.exe", "codex"):
+        found = shutil.which(name)
+        if found:
+            return found
+    npm_cmd = Path.home() / "AppData" / "Roaming" / "npm" / "codex.cmd"
+    if npm_cmd.is_file():
+        return str(npm_cmd)
+    return None
+
+
+class PersistentAgyWorker:
+    """
+    Holds a warm `agy.exe --input-format stream-json --output-format stream-json`
+    subprocess so turn 1 has zero cold boot (when pre-warmed) and follow-up turns
+    reuse the live conversation + prompt cache for near-instant responses.
+    """
+
+    def __init__(self, model: str, resume_conversation_id: str | None = None) -> None:
+        self.model = model
+        self.resume_conversation_id = resume_conversation_id
+        self.proc: asyncio.subprocess.Process | None = None
+        self.conversation_id: str | None = resume_conversation_id
+        self.lock = asyncio.Lock()
+        self.created_at = time.monotonic()
+        self.last_used = self.created_at
+        self.ready = False
+
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.returncode is None
+
+    async def start(self) -> None:
+        if self.is_alive():
+            return
+        agy_bin = find_agy_binary()
+        if not agy_bin:
+            raise RuntimeError("未找到本机 agy.exe，请确认已安装 Antigravity CLI。")
+
+        cmd = [
+            agy_bin,
+            "--model",
+            self.model,
+            "--mode",
+            "auto",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--add-dir",
+            str(CACHE_DIR),
+        ]
+        if self.resume_conversation_id:
+            cmd.extend(["--conversation", self.resume_conversation_id])
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        self.proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(CACHE_DIR),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        # Wait for the initial `init` event so the worker is 100% warmed up
+        assert self.proc.stdout is not None
+        while True:
+            raw_line = await asyncio.wait_for(self.proc.stdout.readline(), timeout=30.0)
+            if not raw_line:
+                err_txt = ""
+                if self.proc.stderr:
+                    err_txt = (await self.proc.stderr.read()).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(err_txt or "agy 常驻进程启动失败。")
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if evt.get("event") == "init":
+                self.conversation_id = evt.get("conversation_id")
+                self.ready = True
+                break
+
+    async def terminate(self) -> None:
+        proc = self.proc
+        self.proc = None
+        self.ready = False
+        if proc and proc.returncode is None:
+            try:
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    async def run_turn(self, prompt: str) -> AsyncIterator[dict[str, Any]]:
+        self.last_used = time.monotonic()
+        if not self.is_alive():
+            await self.start()
+
+        assert self.proc is not None
+        assert self.proc.stdin is not None
+        assert self.proc.stdout is not None
+
+        msg = {"event": "user", "message": {"content": prompt}}
+        self.proc.stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
+        await self.proc.stdin.drain()
+
+        if self.conversation_id:
+            yield {"type": "init", "conversation_id": self.conversation_id}
+
+        emitted_chunks: list[str] = []
+        final_response = ""
+        had_error = False
+
+        while True:
+            raw_line = await self.proc.stdout.readline()
+            if not raw_line:
+                if not emitted_chunks and not had_error:
+                    err_txt = ""
+                    if self.proc.stderr:
+                        err_txt = (await self.proc.stderr.read()).decode("utf-8", errors="replace").strip()
+                    yield {
+                        "type": "error",
+                        "message": err_txt or "反重力进程意外断开，请重试。",
+                    }
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            event_name = evt.get("event")
+            if event_name == "init":
+                self.conversation_id = evt.get("conversation_id") or self.conversation_id
+                yield {"type": "init", "conversation_id": self.conversation_id}
+            elif event_name == "step_update":
+                su = evt.get("step_update") or {}
+                self.conversation_id = su.get("conversation_id") or self.conversation_id
+                step_type = su.get("step_type") or ""
+                if step_type == "agent_response":
+                    delta = su.get("text_delta") or ""
+                    if delta:
+                        emitted_chunks.append(delta)
+                        yield {"type": "delta", "text": delta}
+                elif step_type == "tool":
+                    tname = su.get("tool_name") or "工具"
+                    yield {"type": "status", "text": f"正在调用 {tname}..."}
+                elif step_type == "thinking":
+                    yield {"type": "status", "text": "反重力正在思考..."}
+            elif event_name == "result":
+                res = evt.get("result") or {}
+                self.conversation_id = res.get("conversation_id") or self.conversation_id
+                status = res.get("status")
+                final_response = res.get("response") or ""
+                if status and status != "SUCCESS":
+                    had_error = True
+                    err_msg = res.get("error") or res.get("message") or f"反重力返回状态：{status}"
+                    yield {"type": "error", "message": str(err_msg)}
+                else:
+                    if not emitted_chunks and final_response:
+                        emitted_chunks.append(final_response)
+                        yield {"type": "delta", "text": final_response}
+                    yield {
+                        "type": "done",
+                        "conversation_id": self.conversation_id,
+                        "full_text": "".join(emitted_chunks) or final_response,
+                    }
+                break
+
+
+# Live persistent agy workers keyed by conversation_id
+AGY_WORKERS: OrderedDict[str, PersistentAgyWorker] = OrderedDict()
+# Standby pre-warmed worker for instant first-turn responses
+STANDBY_WORKER: PersistentAgyWorker | None = None
+STANDBY_LOCK = asyncio.Lock()
+
+# Track active request abort hooks
+ACTIVE_ABORTS: dict[str, Any] = {}
+OLLAMA_SESSIONS: dict[str, list[dict[str, str]]] = {}
+
+
+async def prewarm_standby(model: str = DEFAULT_AGY_MODEL) -> None:
+    global STANDBY_WORKER
+    if STANDBY_LOCK.locked():
+        return
+    async with STANDBY_LOCK:
+        if STANDBY_WORKER and STANDBY_WORKER.is_alive() and STANDBY_WORKER.model == model:
+            return
+        if STANDBY_WORKER:
+            await STANDBY_WORKER.terminate()
+            STANDBY_WORKER = None
+        if not find_agy_binary():
+            return
+        w = PersistentAgyWorker(model)
+        try:
+            await w.start()
+            STANDBY_WORKER = w
+        except Exception:
+            await w.terminate()
+
+
+async def acquire_agy_worker(model: str, conversation_id: str | None) -> tuple[PersistentAgyWorker, bool]:
+    """
+    Returns (worker, is_new_conversation).
+    Reuses an existing live worker for follow-ups, or claims the pre-warmed standby worker.
+    """
+    global STANDBY_WORKER
+
+    if conversation_id and conversation_id in AGY_WORKERS:
+        worker = AGY_WORKERS[conversation_id]
+        if worker.is_alive() and worker.model == model:
+            AGY_WORKERS.move_to_end(conversation_id)
+            return worker, False
+        await worker.terminate()
+        AGY_WORKERS.pop(conversation_id, None)
+
+    # If a persisted conversation_id survived a Zotero/PC restart, try resuming it cleanly
+    if conversation_id:
+        resumed = PersistentAgyWorker(model, resume_conversation_id=conversation_id)
+        try:
+            await resumed.start()
+            return resumed, False
+        except Exception:
+            await resumed.terminate()
+
+    # Claim standby if matching model and alive
+    async with STANDBY_LOCK:
+        if STANDBY_WORKER and STANDBY_WORKER.is_alive() and STANDBY_WORKER.model == model:
+            worker = STANDBY_WORKER
+            STANDBY_WORKER = None
+            asyncio.create_task(prewarm_standby(model))
+            return worker, True
+
+    worker = PersistentAgyWorker(model)
+    await worker.start()
+    asyncio.create_task(prewarm_standby(model))
+    return worker, True
+
+
+async def register_agy_worker(worker: PersistentAgyWorker) -> None:
+    if not worker.conversation_id or not worker.is_alive():
+        return
+    AGY_WORKERS[worker.conversation_id] = worker
+    AGY_WORKERS.move_to_end(worker.conversation_id)
+    while len(AGY_WORKERS) > MAX_LIVE_AGY_WORKERS:
+        _, oldest = AGY_WORKERS.popitem(last=False)
+        if not oldest.lock.locked():
+            await oldest.terminate()
+
+
+async def fetch_ollama_models() -> list[dict[str, str]]:
+    try:
+        async with httpx.AsyncClient(timeout=1.5) as client:
+            resp = await client.get(f"{OLLAMA_BASE}/api/tags")
+            if resp.status_code == 200:
+                models = resp.json().get("models", [])
+                return [
+                    {"id": m["name"], "label": f"Ollama · {m['name']}"}
+                    for m in models
+                    if m.get("name")
+                ]
+    except Exception:
+        pass
+    return []
+
+
+def extract_pdf_to_cache(
+    pdf_path: str,
+    item_meta: dict[str, Any],
+) -> tuple[Path | None, str, str]:
+    if not pdf_path:
+        return None, "", ""
+    path = Path(pdf_path)
+    if not path.is_file():
+        return None, "", ""
+
+    stat = path.stat()
+    key_raw = f"{path.resolve()}|{stat.st_mtime_ns}|{stat.st_size}"
+    digest = hashlib.sha1(key_raw.encode("utf-8")).hexdigest()[:12]
+    safe_item_key = "".join(
+        ch for ch in str(item_meta.get("key") or "paper") if ch.isalnum() or ch in ("-", "_")
+    )[:20] or "paper"
+    cache_file = CACHE_DIR / f"{safe_item_key}_{digest}.md"
+
+    page_index = item_meta.get("page_index")
+    current_page_text = ""
+
+    if cache_file.is_file():
+        full_text = cache_file.read_text(encoding="utf-8", errors="replace")
+        if isinstance(page_index, int) and page_index >= 0:
+            marker = f"\n## Page {page_index + 1}\n"
+            idx = full_text.find(marker)
+            if idx != -1:
+                next_idx = full_text.find("\n## Page ", idx + len(marker))
+                current_page_text = (
+                    full_text[idx:next_idx] if next_idx != -1 else full_text[idx:]
+                ).strip()
+        return cache_file, full_text, current_page_text
+
+    doc = fitz.open(str(path))
+    try:
+        lines = [
+            f"# {item_meta.get('title') or path.stem}",
+            f"- Authors: {item_meta.get('authors') or 'Unknown'}",
+            f"- Year: {item_meta.get('year') or 'Unknown'}",
+            f"- Zotero Item Key: {item_meta.get('key') or 'Unknown'}",
+            f"- Total Pages: {len(doc)}",
+            "",
+        ]
+        for i, page in enumerate(doc):
+            text = (page.get_text("text") or "").strip()
+            block = f"## Page {i + 1}\n{text}\n"
+            lines.append(block)
+            if isinstance(page_index, int) and i == page_index:
+                current_page_text = block.strip()
+        full_text = "\n".join(lines)
+        cache_file.write_text(full_text, encoding="utf-8")
+        return cache_file, full_text, current_page_text
+    finally:
+        doc.close()
+
+
+def build_prompt(
+    *,
+    backend: str,
+    user_prompt: str,
+    scope: str,
+    is_new_conversation: bool,
+    item_meta: dict[str, Any],
+    cache_file: Path | None,
+    full_text: str,
+    current_page_text: str,
+) -> str:
+    title = item_meta.get("title") or ""
+    authors = item_meta.get("authors") or ""
+    year = item_meta.get("year") or ""
+    item_key = item_meta.get("key") or ""
+    selected_text = (item_meta.get("selected_text") or "").strip()
+    page_index = item_meta.get("page_index")
+
+    parts: list[str] = []
+
+    if scope == "library":
+        if is_new_conversation:
+            parts.append(
+                "你现在作为 Zotero 学术科研助手运行在用户的 Zotero 侧边栏中。请默认使用简体中文回答，公式使用标准 LaTeX（行内 `$...$`，独立公式 `$$...$$`），准确引用文献标题和作者年份。\n"
+                "用户选择了【检索整个 Zotero 文库】模式：请优先调用已连接的 zotero MCP 工具查询用户真实文献库后再作答，不要编造文献。"
+            )
+            if title:
+                parts.append(f"当前用户正在浏览的文献参考：{title}（{authors}, {year}, Key: {item_key}）。")
+        if selected_text:
+            parts.append(f"用户当前划选的原文片段：\n> {selected_text}")
+        parts.append(f"用户问题：\n{user_prompt}")
+        return "\n\n".join(parts)
+
+    # Single-paper mode: always pass context directly inline so zero extra tool round-trips are needed!
+    if is_new_conversation:
+        parts.append(
+            "你是 Zotero 论文助读专家，请直接基于下面提供的论文原文用简体中文作答，不需要调用外部文件工具。数学公式请使用标准 LaTeX（行内 `$...$`，独立块级 `$$...$$`），不要编造原文未出现的数据。"
+        )
+        if title:
+            parts.append(
+                f"论文信息：{title}（作者：{authors or '未知'}；年份：{year or '未知'}）"
+            )
+        if isinstance(page_index, int) and page_index >= 0:
+            parts.append(f"用户当前页：第 {page_index + 1} 页")
+
+        if selected_text and current_page_text:
+            # Fast path for PDF text selection: send current page + abstract/head (~8K chars) for ultra-fast replies
+            intro_snippet = full_text[:3000] if full_text else ""
+            parts.append(f"论文开头/摘要节选：\n<paper_head>\n{intro_snippet}\n</paper_head>")
+            parts.append(f"当前所在页面原文：\n<current_page>\n{current_page_text[:6000]}\n</current_page>")
+        elif full_text:
+            max_chars = 65000 if backend in ("agy", "codex") else 10000
+            parts.append(f"论文全文如下：\n<paper_text>\n{full_text[:max_chars]}\n</paper_text>")
+    else:
+        if isinstance(page_index, int) and page_index >= 0 and current_page_text and selected_text:
+            parts.append(f"（当前页：第 {page_index + 1} 页）\n{current_page_text[:3000]}")
+
+    if selected_text:
+        parts.append(f"用户在 PDF 中选中的段落：\n> {selected_text}")
+
+    parts.append(f"用户问题：\n{user_prompt}")
+    return "\n\n".join(parts)
+
+
+def sse_pack(payload: dict[str, Any]) -> bytes:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+
+
+async def stream_agy(
+    *,
+    request_id: str,
+    model: str,
+    user_prompt: str,
+    scope: str,
+    conversation_id: str | None,
+    item_meta: dict[str, Any],
+    cache_file: Path | None,
+    full_text: str,
+    current_page_text: str,
+) -> AsyncIterator[bytes]:
+    target_model = model or DEFAULT_AGY_MODEL
+    yield sse_pack({"type": "status", "text": f"正在连接反重力 ({target_model})..."})
+
+    try:
+        worker, is_new = await acquire_agy_worker(target_model, conversation_id)
+    except Exception as exc:
+        yield sse_pack({"type": "error", "message": f"启动反重力失败：{exc}"})
+        return
+
+    final_prompt = build_prompt(
+        backend="agy",
+        user_prompt=user_prompt,
+        scope=scope,
+        is_new_conversation=is_new,
+        item_meta=item_meta,
+        cache_file=cache_file,
+        full_text=full_text,
+        current_page_text=current_page_text,
+    )
+
+    ACTIVE_ABORTS[request_id] = worker.terminate
+    try:
+        async with worker.lock:
+            async for evt in worker.run_turn(final_prompt):
+                if evt.get("type") == "init":
+                    evt["request_id"] = request_id
+                yield sse_pack(evt)
+        await register_agy_worker(worker)
+    except Exception as exc:
+        await worker.terminate()
+        yield sse_pack({"type": "error", "message": f"反重力请求异常：{exc}"})
+    finally:
+        ACTIVE_ABORTS.pop(request_id, None)
+
+
+async def stream_codex(
+    *,
+    request_id: str,
+    model: str,
+    prompt: str,
+    conversation_id: str | None,
+) -> AsyncIterator[bytes]:
+    codex_bin = find_codex_binary()
+    if not codex_bin:
+        yield sse_pack({"type": "error", "message": "未找到本机 codex 命令，请确认已安装 Codex CLI。"})
+        return
+
+    if conversation_id:
+        cmd = [
+            codex_bin,
+            "exec",
+            "resume",
+            conversation_id,
+            "--skip-git-repo-check",
+            "--json",
+            "-c",
+            'approval_policy="never"',
+        ]
+    else:
+        cmd = [
+            codex_bin,
+            "exec",
+            "--skip-git-repo-check",
+            "--json",
+            "-s",
+            "read-only",
+            "-c",
+            'approval_policy="never"',
+        ]
+    if model and model != "default":
+        cmd.extend(["-m", model])
+    cmd.append("-")
+
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    yield sse_pack({"type": "status", "text": "正在连接本机 Codex..."})
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(CACHE_DIR),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception as exc:
+        yield sse_pack({"type": "error", "message": f"启动 Codex 失败：{exc}"})
+        return
+
+    async def abort_proc() -> None:
+        if proc.returncode is None:
+            proc.terminate()
+
+    ACTIVE_ABORTS[request_id] = abort_proc
+    conv_id = conversation_id
+    emitted_chunks: list[str] = []
+    last_error: str | None = None
+
+    try:
+        assert proc.stdin is not None
+        proc.stdin.write(prompt.encode("utf-8"))
+        await proc.stdin.drain()
+        proc.stdin.close()
+
+        assert proc.stdout is not None
+        while True:
+            raw_line = await proc.stdout.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            etype = evt.get("type")
+            if etype == "thread.started":
+                conv_id = evt.get("thread_id") or conv_id
+                yield sse_pack({"type": "init", "conversation_id": conv_id, "request_id": request_id})
+            elif etype == "turn.started":
+                yield sse_pack({"type": "status", "text": "Codex 正在分析..."})
+            elif etype in ("item.delta", "response.output_text.delta"):
+                delta = evt.get("delta") or ""
+                if isinstance(delta, dict):
+                    delta = delta.get("text") or ""
+                if delta:
+                    emitted_chunks.append(delta)
+                    yield sse_pack({"type": "delta", "text": delta})
+            elif etype == "item.completed":
+                item = evt.get("item") or {}
+                itype = item.get("type")
+                if itype in ("agent_message", "message"):
+                    text = item.get("text") or ""
+                    if not text and isinstance(item.get("content"), list):
+                        text = "".join(
+                            c.get("text", "") for c in item["content"] if isinstance(c, dict)
+                        )
+                    if text and not emitted_chunks:
+                        emitted_chunks.append(text)
+                        yield sse_pack({"type": "delta", "text": text})
+                elif itype in ("mcp_tool_call", "command_execution"):
+                    yield sse_pack({"type": "status", "text": "Codex 正在检索 Zotero 文库..."})
+            elif etype == "error":
+                msg = evt.get("message") or ""
+                if msg:
+                    last_error = msg
+            elif etype == "turn.failed":
+                err = evt.get("error") or {}
+                last_error = err.get("message") or last_error or "Codex 执行失败"
+
+        await proc.wait()
+        if last_error and not emitted_chunks:
+            yield sse_pack({"type": "error", "message": last_error})
+        elif proc.returncode != 0 and not emitted_chunks:
+            stderr_text = ""
+            if proc.stderr:
+                stderr_text = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()
+            yield sse_pack({
+                "type": "error",
+                "message": stderr_text or f"Codex 退出异常（代码 {proc.returncode}）。",
+            })
+        else:
+            yield sse_pack({
+                "type": "done",
+                "conversation_id": conv_id,
+                "full_text": "".join(emitted_chunks),
+            })
+    finally:
+        ACTIVE_ABORTS.pop(request_id, None)
+        if proc.returncode is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+
+async def stream_ollama(
+    *,
+    request_id: str,
+    model: str,
+    prompt: str,
+    conversation_id: str | None,
+) -> AsyncIterator[bytes]:
+    conv_id = conversation_id or f"ollama-{uuid.uuid4().hex[:10]}"
+    history = OLLAMA_SESSIONS.setdefault(conv_id, [])
+    history.append({"role": "user", "content": prompt})
+
+    yield sse_pack({"type": "init", "conversation_id": conv_id, "request_id": request_id})
+    yield sse_pack({"type": "status", "text": f"正在调用本地 Ollama ({model or 'qwen2.5:3b'})..."})
+
+    emitted_chunks: list[str] = []
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=5.0)) as client:
+            async with client.stream(
+                "POST",
+                f"{OLLAMA_BASE}/api/chat",
+                json={
+                    "model": model or "qwen2.5:3b",
+                    "messages": history,
+                    "stream": True,
+                    "options": {"num_ctx": 12288},
+                },
+            ) as resp:
+                if resp.status_code != 200:
+                    body = (await resp.aread()).decode("utf-8", errors="replace")
+                    yield sse_pack({"type": "error", "message": f"Ollama 返回错误 ({resp.status_code})：{body}"})
+                    history.pop()
+                    return
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    delta = (data.get("message") or {}).get("content") or ""
+                    if delta:
+                        emitted_chunks.append(delta)
+                        yield sse_pack({"type": "delta", "text": delta})
+        full_text = "".join(emitted_chunks)
+        history.append({"role": "assistant", "content": full_text})
+        yield sse_pack({"type": "done", "conversation_id": conv_id, "full_text": full_text})
+    except httpx.ConnectError:
+        history.pop()
+        yield sse_pack({
+            "type": "error",
+            "message": "无法连接本地 Ollama（127.0.0.1:11434）。请先在开始菜单打开 Ollama，或顶部切换到「反重力 (agy)」/「Codex」。",
+        })
+    except Exception as exc:
+        history.pop()
+        yield sse_pack({"type": "error", "message": f"Ollama 请求失败：{exc}"})
+
+
+async def health(request: Request) -> JSONResponse:
+    ollama_models = await fetch_ollama_models()
+    return JSONResponse(
+        {
+            "status": "ok",
+            "version": VERSION,
+            "warm_agy": STANDBY_WORKER is not None and STANDBY_WORKER.is_alive(),
+            "live_agy_sessions": len(AGY_WORKERS),
+            "backends": {
+                "agy": find_agy_binary() is not None,
+                "codex": find_codex_binary() is not None,
+                "ollama": len(ollama_models) > 0,
+            },
+        }
+    )
+
+
+async def models(request: Request) -> JSONResponse:
+    ollama_models = await fetch_ollama_models()
+    if not ollama_models:
+        ollama_models = [{"id": "qwen2.5:3b", "label": "Ollama · qwen2.5:3b (需先启动 Ollama)"}]
+    return JSONResponse(
+        {
+            "agy": AGY_MODELS,
+            "codex": CODEX_MODELS,
+            "ollama": ollama_models,
+        }
+    )
+
+
+async def chat(request: Request) -> StreamingResponse:
+    body = await request.json()
+    backend = body.get("backend") or "agy"
+    model = body.get("model") or ""
+    user_prompt = (body.get("prompt") or "").strip()
+    scope = body.get("scope") or "paper"
+    conversation_id = body.get("conversation_id") or None
+    item_meta = body.get("item") or {}
+    request_id = body.get("request_id") or uuid.uuid4().hex[:12]
+
+    if not user_prompt:
+        return JSONResponse({"error": "prompt is required"}, status_code=400)
+
+    cache_file: Path | None = None
+    full_text = ""
+    current_page_text = ""
+    if scope == "paper":
+        try:
+            cache_file, full_text, current_page_text = await asyncio.to_thread(
+                extract_pdf_to_cache,
+                item_meta.get("pdf_path") or "",
+                item_meta,
+            )
+        except Exception:
+            cache_file, full_text, current_page_text = None, "", ""
+
+    if backend == "agy":
+        gen = stream_agy(
+            request_id=request_id,
+            model=model,
+            user_prompt=user_prompt,
+            scope=scope,
+            conversation_id=conversation_id,
+            item_meta=item_meta,
+            cache_file=cache_file,
+            full_text=full_text,
+            current_page_text=current_page_text,
+        )
+    elif backend == "codex":
+        final_prompt = build_prompt(
+            backend="codex",
+            user_prompt=user_prompt,
+            scope=scope,
+            is_new_conversation=(conversation_id is None),
+            item_meta=item_meta,
+            cache_file=cache_file,
+            full_text=full_text,
+            current_page_text=current_page_text,
+        )
+        gen = stream_codex(
+            request_id=request_id,
+            model=model,
+            prompt=final_prompt,
+            conversation_id=conversation_id,
+        )
+    elif backend == "ollama":
+        final_prompt = build_prompt(
+            backend="ollama",
+            user_prompt=user_prompt,
+            scope=scope,
+            is_new_conversation=(conversation_id is None),
+            item_meta=item_meta,
+            cache_file=cache_file,
+            full_text=full_text,
+            current_page_text=current_page_text,
+        )
+        gen = stream_ollama(
+            request_id=request_id,
+            model=model,
+            prompt=final_prompt,
+            conversation_id=conversation_id,
+        )
+    else:
+        async def bad_backend() -> AsyncIterator[bytes]:
+            yield sse_pack({"type": "error", "message": f"未知后端：{backend}"})
+
+        gen = bad_backend()
+
+    return StreamingResponse(
+        gen,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+async def abort_request(request: Request) -> JSONResponse:
+    body = await request.json()
+    request_id = body.get("request_id") or ""
+    fn = ACTIVE_ABORTS.get(request_id)
+    if fn:
+        try:
+            await fn()
+            return JSONResponse({"aborted": True})
+        except Exception as exc:
+            return JSONResponse({"aborted": False, "error": str(exc)})
+    return JSONResponse({"aborted": False})
+
+
+def history_file_path(session_key: str) -> Path:
+    raw = (session_key or "__default__").strip()
+    safe = "".join(ch for ch in raw if ch.isalnum() or ch in ("-", "_"))[:48]
+    if not safe:
+        safe = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+    return HISTORY_DIR / f"{safe}.json"
+
+
+async def get_history(request: Request) -> JSONResponse:
+    key = request.query_params.get("key") or "__default__"
+    path = history_file_path(key)
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return JSONResponse(
+                    {
+                        "key": key,
+                        "conversationIds": data.get("conversationIds")
+                        or {"agy": None, "codex": None, "ollama": None},
+                        "messages": data.get("messages") or [],
+                    }
+                )
+        except Exception:
+            pass
+    return JSONResponse(
+        {
+            "key": key,
+            "conversationIds": {"agy": None, "codex": None, "ollama": None},
+            "messages": [],
+        }
+    )
+
+
+async def save_history(request: Request) -> JSONResponse:
+    body = await request.json()
+    key = body.get("key") or "__default__"
+    path = history_file_path(key)
+    payload = {
+        "key": key,
+        "updatedAt": int(time.time()),
+        "conversationIds": body.get("conversationIds")
+        or {"agy": None, "codex": None, "ollama": None},
+        "messages": (body.get("messages") or [])[-120:],
+    }
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return JSONResponse({"saved": True, "key": key, "count": len(payload["messages"])})
+
+
+async def delete_history(request: Request) -> JSONResponse:
+    key = request.query_params.get("key") or ""
+    if not key:
+        try:
+            body = await request.json()
+            key = body.get("key") or ""
+        except Exception:
+            key = ""
+    if key:
+        path = history_file_path(key)
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                cids = (data.get("conversationIds") or {}).values()
+                for cid in cids:
+                    if cid and cid in AGY_WORKERS:
+                        w = AGY_WORKERS.pop(cid)
+                        await w.terminate()
+                    if cid and cid in OLLAMA_SESSIONS:
+                        OLLAMA_SESSIONS.pop(cid, None)
+            except Exception:
+                pass
+            try:
+                path.unlink()
+            except Exception:
+                pass
+    return JSONResponse({"deleted": True, "key": key})
+
+
+async def reset_session(request: Request) -> JSONResponse:
+    body = await request.json()
+    conv_id = body.get("conversation_id") or ""
+    if conv_id and conv_id in AGY_WORKERS:
+        worker = AGY_WORKERS.pop(conv_id)
+        await worker.terminate()
+    if conv_id and conv_id in OLLAMA_SESSIONS:
+        OLLAMA_SESSIONS.pop(conv_id, None)
+    return JSONResponse({"reset": True})
+
+
+async def updates_json(request: Request) -> JSONResponse:
+    return JSONResponse({"addons": {}})
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app: Starlette):
+    asyncio.create_task(prewarm_standby(DEFAULT_AGY_MODEL))
+    try:
+        yield
+    finally:
+        global STANDBY_WORKER
+        if STANDBY_WORKER:
+            await STANDBY_WORKER.terminate()
+            STANDBY_WORKER = None
+        for worker in list(AGY_WORKERS.values()):
+            await worker.terminate()
+        AGY_WORKERS.clear()
+
+
+app = Starlette(
+    routes=[
+        Route("/api/health", health, methods=["GET"]),
+        Route("/api/models", models, methods=["GET"]),
+        Route("/api/chat", chat, methods=["POST"]),
+        Route("/api/abort", abort_request, methods=["POST"]),
+        Route("/api/reset", reset_session, methods=["POST"]),
+        Route("/api/history", get_history, methods=["GET"]),
+        Route("/api/history", save_history, methods=["POST"]),
+        Route("/api/history", delete_history, methods=["DELETE"]),
+        Route("/api/updates.json", updates_json, methods=["GET"]),
+    ],
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+if __name__ == "__main__":
+    log_path = BASE_DIR / "bridge.log"
+    if sys.stdout is None:
+        sys.stdout = open(log_path, "a", encoding="utf-8", buffering=1)
+    if sys.stderr is None:
+        sys.stderr = open(log_path, "a", encoding="utf-8", buffering=1)
+    uvicorn.run(app, host=HOST, port=PORT, log_config=None, access_log=False)
