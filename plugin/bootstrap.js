@@ -66,7 +66,9 @@ let cachedModels = {
   ollama: [{ id: "qwen2.5:3b", label: "Ollama · qwen2.5:3b" }],
 };
 
-// Shared user preference across tabs during session
+// Shared user preference across tabs & persisted via Zotero.Prefs
+const PREF_PREFIX = "extensions.zotero.AgentSidebar.";
+
 const uiPrefs = {
   backend: "agy",
   modelByBackend: {
@@ -76,6 +78,55 @@ const uiPrefs = {
   },
   scope: "paper", // "paper" | "library"
 };
+
+let prefsLoaded = false;
+
+function readStringPref(subKey) {
+  try {
+    const val = Zotero.Prefs.get(`${PREF_PREFIX}${subKey}`, true);
+    return typeof val === "string" ? val.trim() : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function writeStringPref(subKey, value) {
+  try {
+    Zotero.Prefs.set(`${PREF_PREFIX}${subKey}`, String(value || ""), true);
+  } catch (_) {}
+}
+
+function loadUiPrefs() {
+  if (prefsLoaded) return;
+  prefsLoaded = true;
+  const savedBackend = readStringPref("backend");
+  if (savedBackend === "agy" || savedBackend === "codex" || savedBackend === "ollama") {
+    uiPrefs.backend = savedBackend;
+  }
+  const savedScope = readStringPref("scope");
+  if (savedScope === "paper" || savedScope === "library") {
+    uiPrefs.scope = savedScope;
+  }
+  for (const b of ["agy", "codex", "ollama"]) {
+    const savedModel = readStringPref(`model.${b}`);
+    if (savedModel) {
+      uiPrefs.modelByBackend[b] = savedModel;
+    }
+  }
+}
+
+function triggerPrewarm(win, model) {
+  if (!win || !model) return;
+  try {
+    win
+      .fetch(`${getBridgeUrl()}/api/prewarm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model }),
+      })
+      .catch(() => {});
+  } catch (_) {}
+}
 
 function getSession(sessionKey) {
   const key = sessionKey || "__library__";
@@ -171,6 +222,16 @@ function injectStyles(doc, rootEl) {
       background: #dc2626;
       color: #ffffff;
       border-color: #dc2626;
+    }
+    .zas-btn-vision {
+      border-color: rgba(14,165,233,0.45);
+      background: rgba(14,165,233,0.08);
+    }
+    .zas-btn-vision.active {
+      background: #0284c7;
+      color: #ffffff;
+      border-color: #0284c7;
+      font-weight: 600;
     }
     .zas-status {
       display: inline-flex;
@@ -745,16 +806,223 @@ function escapeHtml(str) {
   return String(str || "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
-function markdownToSimpleNoteHtml(title, mdText) {
-  const blocks = String(mdText || "")
-    .replace(/\r\n/g, "\n")
-    .split(/\n{2,}/)
-    .map((b) => `<p>${escapeHtml(b).replace(/\n/g, "<br/>")}</p>`)
-    .join("");
-  return `<h3>${escapeHtml(title)}</h3>${blocks}`;
+function inlineMarkdownToHtml(text) {
+  const tokens = [];
+  const stash = (html) => {
+    const id = `\u0000T${tokens.length}\u0000`;
+    tokens.push(html);
+    return id;
+  };
+
+  let s = String(text || "");
+  // Protect LaTeX math blocks/inline and inline code before bold/italic transforms
+  s = s.replace(
+    /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)(?:\\.|[^$\\])+(?<!\s)\$)/g,
+    (m) => stash(escapeHtml(m))
+  );
+  s = s.replace(/`([^`]+)`/g, (_, code) => stash(`<code>${escapeHtml(code)}</code>`));
+  s = s.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    (_, label, url) => stash(`<a href="${escapeHtml(url)}">${escapeHtml(label)}</a>`)
+  );
+
+  s = escapeHtml(s);
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+
+  return s.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
+}
+
+function markdownToRichNoteHtml(title, mdText) {
+  const lines = String(mdText || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  const now = new Date();
+  const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
+    now.getDate()
+  ).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(
+    now.getMinutes()
+  ).padStart(2, "0")}`;
+
+  out.push(`<h2>${escapeHtml(title)}</h2>`);
+  out.push(`<p><em>保存时间：${escapeHtml(stamp)}</em></p>`);
+
+  let inCode = false;
+  let codeLines = [];
+  let inMath = false;
+  let mathEndToken = "$$";
+  let mathLines = [];
+  let listType = null;
+  let listItems = [];
+  let quoteLines = [];
+  let paraLines = [];
+
+  const flushPara = () => {
+    if (!paraLines.length) return;
+    out.push(`<p>${paraLines.map((l) => inlineMarkdownToHtml(l)).join("<br/>")}</p>`);
+    paraLines = [];
+  };
+  const flushList = () => {
+    if (!listType || !listItems.length) return;
+    const tag = listType;
+    out.push(`<${tag}>${listItems.map((it) => `<li>${inlineMarkdownToHtml(it)}</li>`).join("")}</${tag}>`);
+    listType = null;
+    listItems = [];
+  };
+  const flushQuote = () => {
+    if (!quoteLines.length) return;
+    out.push(
+      `<blockquote><p>${quoteLines.map((l) => inlineMarkdownToHtml(l)).join("<br/>")}</p></blockquote>`
+    );
+    quoteLines = [];
+  };
+  const flushAll = () => {
+    flushPara();
+    flushList();
+    flushQuote();
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (trimmed.startsWith("```") && !inMath) {
+      flushAll();
+      if (!inCode) {
+        inCode = true;
+        codeLines = [];
+      } else {
+        inCode = false;
+        out.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+      }
+      continue;
+    }
+    if (inCode) {
+      codeLines.push(line);
+      continue;
+    }
+
+    if (inMath) {
+      const endIdx = trimmed.indexOf(mathEndToken);
+      if (endIdx !== -1) {
+        const before = trimmed.slice(0, endIdx);
+        if (before) mathLines.push(before);
+        inMath = false;
+        out.push(`<p>$$${escapeHtml(mathLines.join("\n"))}$$</p>`);
+        mathLines = [];
+      } else {
+        mathLines.push(line);
+      }
+      continue;
+    }
+
+    if (
+      (trimmed.startsWith("$$") && trimmed.endsWith("$$") && trimmed.length > 4) ||
+      (trimmed.startsWith("\\[") && trimmed.endsWith("\\]") && trimmed.length > 4)
+    ) {
+      flushAll();
+      out.push(`<p>$$${escapeHtml(trimmed.slice(2, -2).trim())}$$</p>`);
+      continue;
+    }
+
+    if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
+      flushAll();
+      inMath = true;
+      mathEndToken = trimmed.startsWith("$$") ? "$$" : "\\]";
+      const after = trimmed.slice(2).trim();
+      mathLines = after ? [after] : [];
+      continue;
+    }
+
+    if (!trimmed) {
+      flushAll();
+      continue;
+    }
+
+    if (/^([-*_]){3,}$/.test(trimmed)) {
+      flushAll();
+      out.push("<hr/>");
+      continue;
+    }
+
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      flushAll();
+      const thStyle =
+        'style="border:1px solid #d1d5db;padding:4px 8px;background:#f3f4f6;text-align:left;"';
+      const tdStyle = 'style="border:1px solid #d1d5db;padding:4px 8px;vertical-align:top;"';
+      const headers = splitTableRow(line)
+        .map((c) => `<th ${thStyle}>${inlineMarkdownToHtml(c)}</th>`)
+        .join("");
+      const bodyRows = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim().includes("|")) {
+        const cells = splitTableRow(lines[i])
+          .map((c) => `<td ${tdStyle}>${inlineMarkdownToHtml(c)}</td>`)
+          .join("");
+        bodyRows.push(`<tr>${cells}</tr>`);
+        i++;
+      }
+      i--;
+      out.push(
+        `<table style="border-collapse:collapse;width:100%;margin:6px 0;"><thead><tr>${headers}</tr></thead><tbody>${bodyRows.join("")}</tbody></table>`
+      );
+      continue;
+    }
+
+    const quoteMatch = trimmed.match(/^>\s?(.*)$/);
+    if (quoteMatch) {
+      flushPara();
+      flushList();
+      quoteLines.push(quoteMatch[1]);
+      continue;
+    }
+    flushQuote();
+
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
+    if (headingMatch) {
+      flushAll();
+      const tag = headingMatch[1].length <= 2 ? "h3" : "h4";
+      out.push(`<${tag}>${inlineMarkdownToHtml(headingMatch[2])}</${tag}>`);
+      continue;
+    }
+
+    const ulMatch = trimmed.match(/^[-*•]\s+(.*)$/);
+    if (ulMatch) {
+      flushPara();
+      if (listType !== "ul") {
+        flushList();
+        listType = "ul";
+      }
+      listItems.push(ulMatch[1]);
+      continue;
+    }
+
+    const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+    if (olMatch) {
+      flushPara();
+      if (listType !== "ol") {
+        flushList();
+        listType = "ol";
+      }
+      listItems.push(olMatch[1]);
+      continue;
+    }
+
+    flushList();
+    paraLines.push(line);
+  }
+
+  if (inCode && codeLines.length) {
+    out.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+  }
+  if (inMath && mathLines.length) {
+    out.push(`<p>$$${escapeHtml(mathLines.join("\n"))}$$</p>`);
+  }
+  flushAll();
+  return out.join("\n");
 }
 
 async function resolveItemContext(item, win) {
@@ -768,6 +1036,8 @@ async function resolveItemContext(item, win) {
       year: "",
       pdfPath: "",
       pageIndex: null,
+      pageLabel: "",
+      pagesCount: null,
     };
   }
 
@@ -832,11 +1102,29 @@ async function resolveItemContext(item, win) {
   }
 
   let pageIndex = null;
+  let pageLabel = "";
+  let pagesCount = null;
   try {
     const tabID = win?.Zotero_Tabs?.selectedID;
     const reader = tabID ? Zotero.Reader.getByTabID(tabID) : null;
-    if (reader && reader.state && typeof reader.state.pageIndex === "number") {
-      pageIndex = reader.state.pageIndex;
+    if (reader) {
+      const rState = reader._internalReader && reader._internalReader._state;
+      const stats = rState
+        ? rState.primary
+          ? rState.primaryViewStats
+          : rState.secondaryViewStats || rState.primaryViewStats
+        : null;
+      if (stats && typeof stats.pageIndex === "number") {
+        pageIndex = stats.pageIndex;
+      } else if (reader.state && typeof reader.state.pageIndex === "number") {
+        pageIndex = reader.state.pageIndex;
+      }
+      if (stats) {
+        if (stats.pageLabel) pageLabel = String(stats.pageLabel);
+        if (typeof stats.pagesCount === "number" && stats.pagesCount > 0) {
+          pagesCount = stats.pagesCount;
+        }
+      }
     }
   } catch (_) {}
 
@@ -849,6 +1137,8 @@ async function resolveItemContext(item, win) {
     year,
     pdfPath,
     pageIndex,
+    pageLabel,
+    pagesCount,
   };
 }
 
@@ -916,6 +1206,7 @@ async function ensureBridgeOnline(win) {
 }
 
 function createPanelController(body) {
+  loadUiPrefs();
   const doc = body.ownerDocument;
   const win = doc.defaultView;
   injectStyles(doc, body);
@@ -1003,18 +1294,24 @@ function createPanelController(body) {
   // Quick academic prompts
   const quickRow = el(doc, "div", "zas-quick-row");
   const quickPrompts = [
-    ["📝 总结全文", "请精炼总结这篇论文的研究背景、核心方法、关键实验/计算结论以及主要创新点。"],
-    ["📐 核心公式", "请提取并逐项解释这篇论文中的核心力学/数学模型、公式推导及各参数物理含义。"],
-    ["🔬 研究方法", "请拆解这篇论文采用的研究方法、试验/数值模拟参数设置及验证逻辑。"],
-    ["⚖️ 局限与启发", "请分析这篇论文的局限性、适用边界，并给出可进一步研究的方向建议。"],
+    ["📝 总结全文", "请精炼总结这篇论文的研究背景、核心方法、关键实验/计算结论以及主要创新点。", false],
+    ["🖼️ 解析本页图表", "请结合当前页高清截图，详细解读本页中的插图、结构示意图、曲线/云图、公式及表格数据的物理含义与核心结论。", true],
+    ["📐 核心公式", "请提取并逐项解释这篇论文中的核心力学/数学模型、公式推导及各参数物理含义。", false],
+    ["🔬 研究方法", "请拆解这篇论文采用的研究方法、试验/数值模拟参数设置及验证逻辑。", false],
+    ["⚖️ 局限与启发", "请分析这篇论文的局限性、适用边界，并给出可进一步研究的方向建议。", false],
   ];
-  quickPrompts.forEach(([label, promptText]) => {
+  quickPrompts.forEach(([label, promptText, useVision]) => {
     const chip = el(doc, "button", "zas-chip", label);
     chip.type = "button";
     chip.addEventListener("click", () => {
       if (state.streaming) return;
+      if (useVision && uiPrefs.scope === "library") {
+        uiPrefs.scope = "paper";
+        writeStringPref("scope", "paper");
+        syncScopeUI();
+      }
       textarea.value = promptText;
-      sendMessage();
+      sendMessage({ forcePageImage: useVision });
     });
     quickRow.appendChild(chip);
   });
@@ -1029,10 +1326,14 @@ function createPanelController(body) {
   const textarea = el(doc, "textarea", "zas-textarea");
   textarea.placeholder = "向反重力 / Codex 提问（Enter 发送，Shift+Enter 换行）...";
   const footer = el(doc, "div", "zas-footer");
-  const hintEl = el(doc, "span", "zas-hint", "自动保存历史 · 支持划词 · 零次数限制");
+  const hintEl = el(doc, "span", "zas-hint", "自动保存历史 · 支持划词与看图");
   const actionBtns = el(doc, "div", "zas-row");
+  const visionBtn = el(doc, "button", "zas-btn zas-btn-vision", "🖼️ 附当前页图");
+  visionBtn.type = "button";
+  visionBtn.title = "点击开启后，本次提问将自动截取当前 PDF 页面高清图发给模型（看图/公式/曲线）";
   const sendBtn = el(doc, "button", "zas-btn zas-btn-primary", "发送");
   sendBtn.type = "button";
+  actionBtns.appendChild(visionBtn);
   actionBtns.appendChild(sendBtn);
   footer.appendChild(hintEl);
   footer.appendChild(actionBtns);
@@ -1047,10 +1348,16 @@ function createPanelController(body) {
     ctx: null,
     selectedText: "",
     selectedPageIndex: null,
+    includePageImage: false,
     streaming: false,
     activeRequestId: null,
     abortController: null,
   };
+
+  function syncVisionBtnUI() {
+    visionBtn.classList.toggle("active", !!state.includePageImage);
+    visionBtn.textContent = state.includePageImage ? "🖼️ 已附本页图 ✓" : "🖼️ 附当前页图";
+  }
 
   function populateModels() {
     const b = backendSel.value;
@@ -1083,7 +1390,11 @@ function createPanelController(body) {
     }
     if (state.ctx && state.ctx.title) {
       const hasPdf = state.ctx.pdfPath ? "PDF 已就绪" : "无本地 PDF（仅元数据）";
-      paperMetaEl.textContent = `📄 ${state.ctx.title}（${hasPdf}）`;
+      const pageTag =
+        typeof state.ctx.pageIndex === "number"
+          ? `第 ${state.ctx.pageIndex + 1}${state.ctx.pagesCount ? `/${state.ctx.pagesCount}` : ""} 页 · `
+          : "";
+      paperMetaEl.textContent = `📄 ${state.ctx.title}（${pageTag}${hasPdf}）`;
     } else {
       paperMetaEl.textContent = "当前未选中具体论文（可切换「整个文库」模式提问）";
     }
@@ -1198,7 +1509,7 @@ function createPanelController(body) {
               note.parentID = state.ctx.parentItemID;
             }
             const noteTitle = `AI 助读笔记 (${m.metaLabel || "Antigravity/Codex"})`;
-            note.setNote(markdownToSimpleNoteHtml(noteTitle, m.text));
+            note.setNote(markdownToRichNoteHtml(noteTitle, m.text));
             await note.saveTx();
             noteBtn.textContent = "✅ 已存笔记";
             win.setTimeout(() => (noteBtn.textContent = "💾 存为 Zotero 笔记"), 2000);
@@ -1236,8 +1547,21 @@ function createPanelController(body) {
       try {
         const mResp = await win.fetch(`${getBridgeUrl()}/api/models`);
         if (mResp.ok) {
-          cachedModels = await mResp.json();
+          const data = await mResp.json();
+          cachedModels = {
+            agy: data.agy || cachedModels.agy,
+            codex: data.codex || cachedModels.codex,
+            ollama: data.ollama || cachedModels.ollama,
+          };
+          if (!readStringPref("model.agy") && data.preferred_agy_model) {
+            uiPrefs.modelByBackend.agy = data.preferred_agy_model;
+          }
           populateModels();
+          // Ensure bridge prewarms the user's preferred agy model
+          const prefAgy = uiPrefs.modelByBackend.agy;
+          if (prefAgy && info.warm_agy_model && info.warm_agy_model !== prefAgy) {
+            triggerPrewarm(win, prefAgy);
+          }
         }
       } catch (_) {}
       ensureHistoryLoaded(getActiveSessionKey());
@@ -1269,7 +1593,8 @@ function createPanelController(body) {
     setStreaming(false);
   }
 
-  async function sendMessage() {
+  async function sendMessage(options) {
+    const opts = options || {};
     if (state.streaming) {
       await stopGeneration();
       return;
@@ -1288,9 +1613,10 @@ function createPanelController(body) {
       return;
     }
 
-    // Refresh current item context (e.g., current PDF page)
+    // Refresh current item context (including live PDF pageIndex)
     if (state.item) {
       state.ctx = await resolveItemContext(state.item, win);
+      updateMetaBanner();
     }
 
     const backend = backendSel.value;
@@ -1299,9 +1625,32 @@ function createPanelController(body) {
     const sessionKey = getActiveSessionKey();
     const session = getSession(sessionKey);
 
+    const wantPageImage = Boolean(opts.forcePageImage || state.includePageImage);
+    if (wantPageImage && scope === "paper" && !(state.ctx && state.ctx.pdfPath)) {
+      session.messages.push({
+        role: "error",
+        text: "当前选中条目没有本地 PDF 文件，无法截取当前页图像。",
+      });
+      state.includePageImage = false;
+      syncVisionBtnUI();
+      renderMessages();
+      return;
+    }
+
+    const effectivePageIndex =
+      state.selectedPageIndex !== null
+        ? state.selectedPageIndex
+        : state.ctx
+        ? state.ctx.pageIndex
+        : null;
+    const usePageImage = Boolean(wantPageImage && scope === "paper" && state.ctx && state.ctx.pdfPath);
+    const pageTagText = usePageImage
+      ? `[🖼️ 附第 ${typeof effectivePageIndex === "number" ? effectivePageIndex + 1 : 1} 页截图]\n`
+      : "";
+
     const displayPrompt = state.selectedText
-      ? `【引用段落】${state.selectedText.slice(0, 120)}${state.selectedText.length > 120 ? "..." : ""}\n${promptText}`
-      : promptText;
+      ? `${pageTagText}【引用段落】${state.selectedText.slice(0, 120)}${state.selectedText.length > 120 ? "..." : ""}\n${promptText}`
+      : `${pageTagText}${promptText}`;
 
     session.loaded = true;
     session.messages.push({ role: "user", text: displayPrompt });
@@ -1323,7 +1672,12 @@ function createPanelController(body) {
         ? "Codex"
         : `Ollama · ${model}`;
     liveBubble.appendChild(el(doc, "div", "zas-msg-role", backendTitle));
-    const liveStatus = el(doc, "div", "zas-thinking", "正在思考...");
+    const liveStatus = el(
+      doc,
+      "div",
+      "zas-thinking",
+      usePageImage ? "正在截取当前页图像并分析..." : "正在思考..."
+    );
     const liveBody = el(doc, "div", "zas-msg-body");
     liveBubble.appendChild(liveStatus);
     liveBubble.appendChild(liveBody);
@@ -1335,6 +1689,7 @@ function createPanelController(body) {
       model,
       prompt: promptText,
       scope,
+      include_page_image: usePageImage,
       conversation_id: session.conversationIds[backend] || null,
       request_id: requestId,
       item: {
@@ -1344,18 +1699,15 @@ function createPanelController(body) {
         year: (state.ctx && state.ctx.year) || "",
         pdf_path: (state.ctx && state.ctx.pdfPath) || "",
         selected_text: state.selectedText || "",
-        page_index:
-          state.selectedPageIndex !== null
-            ? state.selectedPageIndex
-            : state.ctx
-            ? state.ctx.pageIndex
-            : null,
+        page_index: effectivePageIndex,
       },
     };
 
-    // Clear quoted selection once submitted
+    // Clear one-shot attachments once submitted
     state.selectedText = "";
     state.selectedPageIndex = null;
+    state.includePageImage = false;
+    syncVisionBtnUI();
     quoteBox.classList.remove("visible");
 
     let accumulated = "";
@@ -1444,15 +1796,25 @@ function createPanelController(body) {
 
   backendSel.addEventListener("change", () => {
     uiPrefs.backend = backendSel.value;
+    writeStringPref("backend", uiPrefs.backend);
     populateModels();
+    writeStringPref(`model.${uiPrefs.backend}`, modelSel.value);
+    if (uiPrefs.backend === "agy" && modelSel.value) {
+      triggerPrewarm(win, modelSel.value);
+    }
   });
 
   modelSel.addEventListener("change", () => {
     uiPrefs.modelByBackend[backendSel.value] = modelSel.value;
+    writeStringPref(`model.${backendSel.value}`, modelSel.value);
+    if (backendSel.value === "agy" && modelSel.value) {
+      triggerPrewarm(win, modelSel.value);
+    }
   });
 
   btnPaper.addEventListener("click", () => {
     uiPrefs.scope = "paper";
+    writeStringPref("scope", "paper");
     syncScopeUI();
     renderMessages();
     ensureHistoryLoaded(getActiveSessionKey());
@@ -1460,9 +1822,15 @@ function createPanelController(body) {
 
   btnLib.addEventListener("click", () => {
     uiPrefs.scope = "library";
+    writeStringPref("scope", "library");
     syncScopeUI();
     renderMessages();
     ensureHistoryLoaded(getActiveSessionKey());
+  });
+
+  visionBtn.addEventListener("click", () => {
+    state.includePageImage = !state.includePageImage;
+    syncVisionBtnUI();
   });
 
   newChatBtn.addEventListener("click", () => {
@@ -1481,7 +1849,7 @@ function createPanelController(body) {
       });
     }
     win
-      .fetch(`${BRIDGE_URL}/api/history?key=${encodeURIComponent(key)}`, {
+      .fetch(`${getBridgeUrl()}/api/history?key=${encodeURIComponent(key)}`, {
         method: "DELETE",
       })
       .catch(() => {});
@@ -1638,6 +2006,7 @@ function install({ id, version, resourceURI, rootURI }, reason) {}
 async function startup({ id, version, resourceURI, rootURI }, reason) {
   pluginRootURI = rootURI;
   Zotero.debug(`[ZoteroAgentSidebar] startup v${version}`);
+  loadUiPrefs();
   loadKatex(rootURI);
 
   // Inject Fluent localization into already open windows

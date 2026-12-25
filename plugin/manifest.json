@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Zotero Agent Sidebar (Antigravity / Codex)",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "description": "Free, unlimited AI research sidebar inside Zotero 7-11 powered by your local Antigravity CLI (agy), Codex CLI, and Ollama.",
   "author": "libole1998-cell",
   "homepage_url": "https://github.com/libole1998-cell/zotero-agent-sidebar",
@@ -12,7 +12,7 @@
   "applications": {
     "zotero": {
       "id": "zotero-agent-sidebar@local.dev",
-      "update_url": "https://localhost/zotero-agent-sidebar/updates.json",
+      "update_url": "https://raw.githubusercontent.com/libole1998-cell/zotero-agent-sidebar/main/updates.json",
       "strict_min_version": "6.999",
       "strict_max_version": "12.*"
     }

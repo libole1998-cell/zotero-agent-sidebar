@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check Python syntax
+        run: python -m py_compile bridge/server.py build_xpi.py
+
+      - name: Check JavaScript syntax
+        run: node --check plugin/bootstrap.js
+
+      - name: Validate manifest.json and updates.json
+        run: |
+          python - <<'PY'
+          import json, zipfile
+          from pathlib import Path
+
+          manifest = json.loads(Path("plugin/manifest.json").read_text(encoding="utf-8"))
+          updates = json.loads(Path("updates.json").read_text(encoding="utf-8"))
+
+          addon_id = manifest["applications"]["zotero"]["id"]
+          version = manifest["version"]
+          update_url = manifest["applications"]["zotero"]["update_url"]
+
+          assert update_url.startswith("https://"), f"update_url must use https://, got {update_url}"
+          entries = updates["addons"][addon_id]["updates"]
+          assert any(e["version"] == version for e in entries), (
+              f"updates.json missing manifest version {version}"
+          )
+          print(f"Manifest & updates.json OK: {addon_id} v{version}")
+          PY
+
+      - name: Build and verify XPI package
+        run: |
+          python build_xpi.py
+          python - <<'PY'
+          import json, zipfile
+          from pathlib import Path
+
+          version = json.loads(Path("plugin/manifest.json").read_text(encoding="utf-8"))["version"]
+          xpi = Path(f"zotero-agent-sidebar-{version}.xpi")
+          assert xpi.is_file(), f"Missing {xpi}"
+          with zipfile.ZipFile(xpi) as zf:
+              names = set(zf.namelist())
+          required = {
+              "manifest.json",
+              "bootstrap.js",
+              "lib/katex.min.js",
+              "locale/zh-CN/zotero-agent-sidebar.ftl",
+              "locale/en-US/zotero-agent-sidebar.ftl",
+          }
+          missing = required - names
+          assert not missing, f"Missing files in XPI: {missing}"
+          print(f"Verified XPI contents ({len(names)} files): {xpi}")
+          PY

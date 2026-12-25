@@ -2,6 +2,7 @@
 bridge/cache/
 bridge/history/
 bridge/bridge.log
+bridge/state.json
 bridge/.venv/
 .venv/
 

@@ -1,0 +1,18 @@
+{
+  "addons": {
+    "zotero-agent-sidebar@local.dev": {
+      "updates": [
+        {
+          "version": "1.1.0",
+          "update_link": "https://github.com/libole1998-cell/zotero-agent-sidebar/releases/download/v1.1.0/zotero-agent-sidebar-1.1.0.xpi",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "6.999",
+              "strict_max_version": "12.*"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

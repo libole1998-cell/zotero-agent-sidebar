@@ -8,14 +8,15 @@
 
 ## 核心特性 / Features
 
-- **原生 Zotero 右侧边栏**：基于 Zotero 官方 `ItemPaneManager.registerSection` API 构建，兼容 **Zotero 7 / 8 / 9 / 10 / 11**，在主界面与 PDF 阅读器右侧边栏均可直接使用。
+- **原生 Zotero 右侧边栏 & 自动更新**：基于 Zotero 官方 `ItemPaneManager.registerSection` API 构建，兼容 **Zotero 7 / 8 / 9 / 10 / 11**，接入 GitHub `updates.json` 自动检测新版本并一键更新。
 - **零额外订阅费、无次数限制**：直接调用本机官方 CLI（`agy --input-format stream-json` / `codex exec`）或本地 Ollama，无需第三方中转，也无 20 次免费额度上限。
-- **常驻预热进程池（低延迟流式响应）**：本地桥接服务启动时自动预热 `agy` 常驻进程，通过 `stdin` 直传论文全文（避免二次读文件工具调用），多轮追问直接复用会话与 Prompt 缓存。
+- **偏好记忆 + 动态常驻预热进程池**：自动记住你上次选用的后端、模型与范围（`Zotero.Prefs` + `bridge/state.json`），桥接服务启动或切换 `agy` 模型时自动预热对应常驻进程，多轮追问复用会话与 Prompt 缓存。
+- **PDF 当前页高清截图多模态读图 (`🖼️`)**：实时读取 Zotero 阅读器当前页码，点击 **`🖼️ 解析本页图表`** 或勾选 **`🖼️ 附当前页图`** 自动通过 PyMuPDF 渲染当前页 150-DPI 高清图，支持反重力（`agy`）、Codex（`-i`）与多模态 Ollama 直接看图分析曲线、云图、力学模型与扫描公式。
 - **出版级矢量数学公式 + Markdown 表格**：离线内置 **KaTeX 0.16**，借助 Zotero (Gecko) 原生 **MathML** 引擎渲染 `$$...$$`、`$...$`、`\[...\]`、`\(...\)` 公式，并支持宽表格/长公式独立横向滚动与鼠标自由划选复制。
 - **PDF 划词悬浮提问**：在 Zotero PDF 阅读器中选中任意段落，悬浮菜单自动出现 **`✨ 问反重力/Codex`** 与 **`📖 精译并总结`** 按钮。
 - **单篇精读 + 全库 MCP 深度检索**：一键切换 `📄 当前论文` 与 `📚 整个文库(MCP)`（配合开源 [`zotero-mcp`](https://github.com/54yyyu/zotero-mcp) 实现跨分类文献检索与综述）。
 - **本地自动持久化历史**：按论文 Key 自动保存对话记录与会话 ID 到本地 `bridge/history/`，关闭重启 Zotero 后自动恢复并支持续聊。
-- **一键存为 Zotero 笔记**：任意 AI 回复下方一键点击 **`💾 存为 Zotero 笔记`** 直接挂载到当前论文下。
+- **富文本一键存为 Zotero 笔记**：任意 AI 回复下方一键点击 **`💾 存为 Zotero 笔记`**，自动将标题、加粗/斜体、列表、引用块、代码块、边框表格与 LaTeX 公式转换为结构化富文本笔记并挂载到当前论文下。
 
 ---
 
@@ -100,17 +101,21 @@ python3 bridge/server.py
 
 ```text
 zotero-agent-sidebar/
+├── .github/workflows/
+│   ├── ci.yml              # Push/PR 自动语法、清单校验与 .xpi 构建验证
+│   └── release.yml         # 打 v* Tag 自动打包并发布 GitHub Release
 ├── bridge/
-│   ├── server.py           # 本地 HTTP + SSE 桥接服务（仅监听 127.0.0.1:23120）
+│   ├── server.py           # 本地 HTTP + SSE 桥接服务（127.0.0.1:23120 + Host/Origin 安全校验）
 │   ├── requirements.txt    # Python 依赖
 │   ├── start_bridge.vbs    # Windows 无窗口静默启动脚本
 │   └── stop_bridge.ps1     # Windows 停止桥接脚本
 ├── plugin/
-│   ├── manifest.json       # Zotero 7–11 扩展清单
-│   ├── bootstrap.js        # 侧边栏 UI、KaTeX MathML 渲染、PDF 划词与笔记写入
+│   ├── manifest.json       # Zotero 7–11 扩展清单（含 updates.json 自动更新地址）
+│   ├── bootstrap.js        # 侧边栏 UI、偏好记忆、当前页看图、KaTeX MathML 与富文本笔记
 │   ├── lib/katex.min.js    # 离线 KaTeX 0.16.11（MIT License）
 │   ├── icons/              # 侧边栏与标题栏 SVG 图标
 │   └── locale/             # zh-CN / en-US Fluent 本地化文件
+├── updates.json            # Zotero 插件自动更新清单
 ├── build_xpi.py            # .xpi 插件打包脚本
 ├── install.ps1             # Windows 一键部署脚本
 └── LICENSE                 # MIT License
@@ -120,8 +125,8 @@ zotero-agent-sidebar/
 
 ## 隐私与安全说明
 
-- 本地桥接服务**仅绑定 `127.0.0.1:23120`**，不对外网暴露端口。
-- PDF 文本缓存（`bridge/cache/`）、聊天历史（`bridge/history/`）与运行日志（`bridge/bridge.log`）仅存储在本地且已加入 `.gitignore`。
+- 本地桥接服务**仅绑定 `127.0.0.1:23120`**，并启用了 `Host` / `Origin` 白名单中间件：拒绝普通网页（`http://` / `https://` Origin）的跨站请求（返回 `403`）以及 DNS Rebinding 攻击，同时严格校验仅读取合法 `.pdf` 文件。
+- PDF 文本与当前页截图缓存（`bridge/cache/`，自动清理上限 40 张）、聊天历史（`bridge/history/`）、模型偏好（`bridge/state.json`）与运行日志（`bridge/bridge.log`）仅存储在本地且已全部加入 `.gitignore`。
 - 本项目仅调用官方公开文档化的本地 CLI 接口（`agy` / `codex` / `ollama`），不涉及任何账号抓包、Token 提取或商业插件破解。
 
 ## License

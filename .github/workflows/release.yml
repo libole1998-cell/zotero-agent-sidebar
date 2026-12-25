@@ -1,0 +1,53 @@
+name: Release XPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify syntax and tag version
+        run: |
+          python -m py_compile bridge/server.py build_xpi.py
+          node --check plugin/bootstrap.js
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          manifest = json.loads(Path("plugin/manifest.json").read_text(encoding="utf-8"))
+          version = manifest["version"]
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_name.startswith("v"):
+              assert ref_name == f"v{version}", (
+                  f"Tag {ref_name} does not match plugin/manifest.json version v{version}"
+              )
+          print(f"Release version verified: v{version}")
+          PY
+
+      - name: Build XPI
+        run: python build_xpi.py
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: zotero-agent-sidebar-*.xpi

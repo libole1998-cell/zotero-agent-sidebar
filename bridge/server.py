@@ -1,15 +1,16 @@
 """
-Local Agent Bridge for Zotero Agent Sidebar (v1.0.2).
-Listens strictly on 127.0.0.1:23120 and connects Zotero's right-sidebar plugin
-to officially installed & signed-in local CLIs:
-  - Google Antigravity CLI (`agy`) via persistent `--input-format stream-json` workers
-  - OpenAI Codex CLI (`codex`)
-  - Local Ollama (`http://127.0.0.1:11434`)
+Local Agent Bridge for Zotero Agent Sidebar (v1.1.0).
+Listens strictly on 127.0.0.1:23120 with Host/Origin CSRF & DNS-rebinding guards,
+connecting Zotero 7-11's right-sidebar plugin to officially installed local CLIs:
+  - Google Antigravity CLI (`agy`) via pre-warmed persistent `--input-format stream-json` workers
+  - OpenAI Codex CLI (`codex`) with native `-i` image support
+  - Local Ollama (`http://127.0.0.1:11434`) with optional multimodal image support
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import json
@@ -27,20 +28,23 @@ import httpx
 import pymupdf as fitz
 import uvicorn
 from starlette.applications import Starlette
-from starlette.middleware.cors import CORSMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 HOST = "127.0.0.1"
 PORT = 23120
-VERSION = "1.0.4"
+VERSION = "1.1.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / "cache"
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
+PAGE_IMG_DIR = CACHE_DIR / "pages"
 HISTORY_DIR = BASE_DIR / "history"
-HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+STATE_FILE = BASE_DIR / "state.json"
+
+for _d in (CACHE_DIR, PAGE_IMG_DIR, HISTORY_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
 
 OLLAMA_BASE = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
 if not OLLAMA_BASE.startswith("http"):
@@ -64,6 +68,94 @@ CODEX_MODELS = [
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 MAX_LIVE_AGY_WORKERS = 3
+MAX_CACHED_PAGE_IMAGES = 40
+
+ALLOWED_HOSTS = {
+    f"127.0.0.1:{PORT}",
+    f"localhost:{PORT}",
+    f"[::1]:{PORT}",
+    "127.0.0.1",
+    "localhost",
+}
+
+ALLOWED_ORIGIN_PREFIXES = (
+    "chrome://",
+    "resource://",
+    "moz-extension://",
+    "file://",
+)
+
+
+def is_origin_allowed(origin: str | None) -> bool:
+    """
+    Allow only Zotero chrome/resource/extension origins or missing/null Origin
+    (native desktop & CLI clients). Reject http(s):// browser webpage origins
+    to prevent cross-site CSRF from arbitrary web pages.
+    """
+    if not origin or origin == "null":
+        return True
+    lower = origin.lower()
+    return lower.startswith(ALLOWED_ORIGIN_PREFIXES)
+
+
+class LocalSecurityMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next) -> Response:
+        host = (request.headers.get("host") or "").lower().strip()
+        if host and host not in ALLOWED_HOSTS:
+            return JSONResponse({"error": "Forbidden host"}, status_code=403)
+
+        origin = request.headers.get("origin")
+        if not is_origin_allowed(origin):
+            return JSONResponse(
+                {"error": "Forbidden cross-site origin (only Zotero local origins allowed)"},
+                status_code=403,
+            )
+
+        if request.method == "OPTIONS":
+            resp = Response(status_code=204)
+        else:
+            resp = await call_next(request)
+
+        if origin and is_origin_allowed(origin):
+            resp.headers["Access-Control-Allow-Origin"] = origin
+            resp.headers["Vary"] = "Origin"
+        else:
+            resp.headers["Access-Control-Allow-Origin"] = "null"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        return resp
+
+
+def load_preferred_agy_model() -> str:
+    if STATE_FILE.is_file():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            model = data.get("preferred_agy_model")
+            if isinstance(model, str) and model.strip():
+                return model.strip()
+        except Exception:
+            pass
+    return DEFAULT_AGY_MODEL
+
+
+def save_preferred_agy_model(model: str) -> None:
+    if not model:
+        return
+    try:
+        data: dict[str, Any] = {}
+        if STATE_FILE.is_file():
+            try:
+                data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+        if data.get("preferred_agy_model") == model:
+            return
+        data["preferred_agy_model"] = model
+        tmp = STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(STATE_FILE)
+    except Exception:
+        pass
 
 
 def find_agy_binary() -> str | None:
@@ -89,9 +181,9 @@ def find_codex_binary() -> str | None:
 
 class PersistentAgyWorker:
     """
-    Holds a warm `agy.exe --input-format stream-json --output-format stream-json`
-    subprocess so turn 1 has zero cold boot (when pre-warmed) and follow-up turns
-    reuse the live conversation + prompt cache for near-instant responses.
+    Holds a warm `agy --input-format stream-json --output-format stream-json`
+    subprocess so turn 1 skips cold boot (when pre-warmed) and follow-up turns
+    reuse the live conversation + prompt cache.
     """
 
     def __init__(self, model: str, resume_conversation_id: str | None = None) -> None:
@@ -112,7 +204,7 @@ class PersistentAgyWorker:
             return
         agy_bin = find_agy_binary()
         if not agy_bin:
-            raise RuntimeError("未找到本机 agy.exe，请确认已安装 Antigravity CLI。")
+            raise RuntimeError("未找到本机 agy 可执行文件，请确认已安装 Antigravity CLI。")
 
         cmd = [
             agy_bin,
@@ -130,6 +222,7 @@ class PersistentAgyWorker:
         ]
         if self.resume_conversation_id:
             cmd.extend(["--conversation", self.resume_conversation_id])
+
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
 
@@ -142,7 +235,6 @@ class PersistentAgyWorker:
             env=env,
             creationflags=CREATE_NO_WINDOW,
         )
-        # Wait for the initial `init` event so the worker is 100% warmed up
         assert self.proc.stdout is not None
         while True:
             raw_line = await asyncio.wait_for(self.proc.stdout.readline(), timeout=30.0)
@@ -237,7 +329,10 @@ class PersistentAgyWorker:
                         yield {"type": "delta", "text": delta}
                 elif step_type == "tool":
                     tname = su.get("tool_name") or "工具"
-                    yield {"type": "status", "text": f"正在调用 {tname}..."}
+                    if tname in ("read_file", "view_file"):
+                        yield {"type": "status", "text": "反重力正在看图分析当前页..."}
+                    else:
+                        yield {"type": "status", "text": f"正在调用 {tname}..."}
                 elif step_type == "thinking":
                     yield {"type": "status", "text": "反重力正在思考..."}
             elif event_name == "result":
@@ -261,30 +356,29 @@ class PersistentAgyWorker:
                 break
 
 
-# Live persistent agy workers keyed by conversation_id
 AGY_WORKERS: OrderedDict[str, PersistentAgyWorker] = OrderedDict()
-# Standby pre-warmed worker for instant first-turn responses
 STANDBY_WORKER: PersistentAgyWorker | None = None
 STANDBY_LOCK = asyncio.Lock()
 
-# Track active request abort hooks
 ACTIVE_ABORTS: dict[str, Any] = {}
-OLLAMA_SESSIONS: dict[str, list[dict[str, str]]] = {}
+OLLAMA_SESSIONS: dict[str, list[dict[str, Any]]] = {}
 
 
-async def prewarm_standby(model: str = DEFAULT_AGY_MODEL) -> None:
+async def prewarm_standby(model: str | None = None) -> None:
     global STANDBY_WORKER
-    if STANDBY_LOCK.locked():
-        return
     async with STANDBY_LOCK:
-        if STANDBY_WORKER and STANDBY_WORKER.is_alive() and STANDBY_WORKER.model == model:
+        target_model = load_preferred_agy_model() if model is None else model
+        latest = load_preferred_agy_model()
+        if latest and latest != target_model:
+            target_model = latest
+        if STANDBY_WORKER and STANDBY_WORKER.is_alive() and STANDBY_WORKER.model == target_model:
             return
         if STANDBY_WORKER:
             await STANDBY_WORKER.terminate()
             STANDBY_WORKER = None
         if not find_agy_binary():
             return
-        w = PersistentAgyWorker(model)
+        w = PersistentAgyWorker(target_model)
         try:
             await w.start()
             STANDBY_WORKER = w
@@ -293,11 +387,8 @@ async def prewarm_standby(model: str = DEFAULT_AGY_MODEL) -> None:
 
 
 async def acquire_agy_worker(model: str, conversation_id: str | None) -> tuple[PersistentAgyWorker, bool]:
-    """
-    Returns (worker, is_new_conversation).
-    Reuses an existing live worker for follow-ups, or claims the pre-warmed standby worker.
-    """
     global STANDBY_WORKER
+    save_preferred_agy_model(model)
 
     if conversation_id and conversation_id in AGY_WORKERS:
         worker = AGY_WORKERS[conversation_id]
@@ -307,7 +398,6 @@ async def acquire_agy_worker(model: str, conversation_id: str | None) -> tuple[P
         await worker.terminate()
         AGY_WORKERS.pop(conversation_id, None)
 
-    # If a persisted conversation_id survived a Zotero/PC restart, try resuming it cleanly
     if conversation_id:
         resumed = PersistentAgyWorker(model, resume_conversation_id=conversation_id)
         try:
@@ -316,7 +406,6 @@ async def acquire_agy_worker(model: str, conversation_id: str | None) -> tuple[P
         except Exception:
             await resumed.terminate()
 
-    # Claim standby if matching model and alive
     async with STANDBY_LOCK:
         if STANDBY_WORKER and STANDBY_WORKER.is_alive() and STANDBY_WORKER.model == model:
             worker = STANDBY_WORKER
@@ -357,14 +446,69 @@ async def fetch_ollama_models() -> list[dict[str, str]]:
     return []
 
 
+def validate_pdf_path(pdf_path: str) -> Path | None:
+    if not pdf_path:
+        return None
+    try:
+        path = Path(pdf_path)
+        if path.is_file() and path.suffix.lower() == ".pdf":
+            return path
+    except Exception:
+        pass
+    return None
+
+
+def prune_page_image_cache() -> None:
+    try:
+        pngs = sorted(PAGE_IMG_DIR.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in pngs[MAX_CACHED_PAGE_IMAGES:]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def render_pdf_page_png(
+    pdf_path: str,
+    page_index: int | None,
+    item_meta: dict[str, Any],
+) -> tuple[Path | None, int | None]:
+    """
+    Render the active PDF page to a crisp 150-DPI PNG inside CACHE_DIR/pages/.
+    Returns (png_path, 1-based page_number).
+    """
+    path = validate_pdf_path(pdf_path)
+    if not path:
+        return None, None
+
+    idx = page_index if isinstance(page_index, int) and page_index >= 0 else 0
+    stat = path.stat()
+    key_raw = f"{path.resolve()}|{stat.st_mtime_ns}|{stat.st_size}|{idx}"
+    digest = hashlib.sha1(key_raw.encode("utf-8")).hexdigest()[:12]
+    safe_item_key = "".join(
+        ch for ch in str(item_meta.get("key") or "paper") if ch.isalnum() or ch in ("-", "_")
+    )[:20] or "paper"
+
+    doc = fitz.open(str(path))
+    try:
+        if len(doc) == 0:
+            return None, None
+        clamped = max(0, min(idx, len(doc) - 1))
+        out_png = PAGE_IMG_DIR / f"{safe_item_key}_p{clamped + 1}_{digest}.png"
+        if not out_png.is_file():
+            pix = doc[clamped].get_pixmap(dpi=150)
+            pix.save(str(out_png))
+            prune_page_image_cache()
+        return out_png, clamped + 1
+    finally:
+        doc.close()
+
+
 def extract_pdf_to_cache(
     pdf_path: str,
     item_meta: dict[str, Any],
 ) -> tuple[Path | None, str, str]:
-    if not pdf_path:
-        return None, "", ""
-    path = Path(pdf_path)
-    if not path.is_file():
+    path = validate_pdf_path(pdf_path)
+    if not path:
         return None, "", ""
 
     stat = path.stat()
@@ -420,9 +564,10 @@ def build_prompt(
     scope: str,
     is_new_conversation: bool,
     item_meta: dict[str, Any],
-    cache_file: Path | None,
     full_text: str,
     current_page_text: str,
+    page_png: Path | None = None,
+    page_num: int | None = None,
 ) -> str:
     title = item_meta.get("title") or ""
     authors = item_meta.get("authors") or ""
@@ -446,11 +591,15 @@ def build_prompt(
         parts.append(f"用户问题：\n{user_prompt}")
         return "\n\n".join(parts)
 
-    # Single-paper mode: always pass context directly inline so zero extra tool round-trips are needed!
     if is_new_conversation:
-        parts.append(
-            "你是 Zotero 论文助读专家，请直接基于下面提供的论文原文用简体中文作答，不需要调用外部文件工具。数学公式请使用标准 LaTeX（行内 `$...$`，独立块级 `$$...$$`），不要编造原文未出现的数据。"
-        )
+        if page_png:
+            parts.append(
+                "你是 Zotero 学术论文多模态助读专家。请默认使用简体中文回答，数学公式严格使用标准 LaTeX（行内 `$...$`，独立块级 `$$...$$`），不要编造原文未出现的数据。"
+            )
+        else:
+            parts.append(
+                "你是 Zotero 论文助读专家，请直接基于下面提供的论文原文用简体中文作答，不需要调用外部文件工具。数学公式请使用标准 LaTeX（行内 `$...$`，独立块级 `$$...$$`），不要编造原文未出现的数据。"
+            )
         if title:
             parts.append(
                 f"论文信息：{title}（作者：{authors or '未知'}；年份：{year or '未知'}）"
@@ -458,8 +607,12 @@ def build_prompt(
         if isinstance(page_index, int) and page_index >= 0:
             parts.append(f"用户当前页：第 {page_index + 1} 页")
 
-        if selected_text and current_page_text:
-            # Fast path for PDF text selection: send current page + abstract/head (~8K chars) for ultra-fast replies
+        if page_png and current_page_text:
+            intro_snippet = full_text[:2500] if full_text else ""
+            if intro_snippet:
+                parts.append(f"论文摘要/开头节选：\n<paper_head>\n{intro_snippet}\n</paper_head>")
+            parts.append(f"当前页提取文本参考：\n<current_page>\n{current_page_text[:5000]}\n</current_page>")
+        elif selected_text and current_page_text:
             intro_snippet = full_text[:3000] if full_text else ""
             parts.append(f"论文开头/摘要节选：\n<paper_head>\n{intro_snippet}\n</paper_head>")
             parts.append(f"当前所在页面原文：\n<current_page>\n{current_page_text[:6000]}\n</current_page>")
@@ -467,8 +620,19 @@ def build_prompt(
             max_chars = 65000 if backend in ("agy", "codex") else 10000
             parts.append(f"论文全文如下：\n<paper_text>\n{full_text[:max_chars]}\n</paper_text>")
     else:
-        if isinstance(page_index, int) and page_index >= 0 and current_page_text and selected_text:
+        if isinstance(page_index, int) and page_index >= 0 and current_page_text and (selected_text or page_png):
             parts.append(f"（当前页：第 {page_index + 1} 页）\n{current_page_text[:3000]}")
+
+    if page_png:
+        if backend == "agy":
+            parts.append(
+                f"【当前页高清截图（第 {page_num} 页）】已渲染至本地文件：`{page_png}`。\n"
+                f"请先使用 `read_file` / `view_file` 查看该图片中的插图、力学结构示意图、曲线云图、扫描公式与表格细节，再结合论文上下文准确解答用户问题。"
+            )
+        else:
+            parts.append(
+                f"【已附带当前页高清截图（第 {page_num} 页）】请仔细观察图片中的插图、力学模型、曲线云图与公式，结合上下文准确回答。"
+            )
 
     if selected_text:
         parts.append(f"用户在 PDF 中选中的段落：\n> {selected_text}")
@@ -489,12 +653,16 @@ async def stream_agy(
     scope: str,
     conversation_id: str | None,
     item_meta: dict[str, Any],
-    cache_file: Path | None,
     full_text: str,
     current_page_text: str,
+    page_png: Path | None,
+    page_num: int | None,
 ) -> AsyncIterator[bytes]:
-    target_model = model or DEFAULT_AGY_MODEL
-    yield sse_pack({"type": "status", "text": f"正在连接反重力 ({target_model})..."})
+    target_model = model or load_preferred_agy_model()
+    if page_png:
+        yield sse_pack({"type": "status", "text": f"已截取第 {page_num} 页高清图，正在连接反重力 ({target_model})..."})
+    else:
+        yield sse_pack({"type": "status", "text": f"正在连接反重力 ({target_model})..."})
 
     try:
         worker, is_new = await acquire_agy_worker(target_model, conversation_id)
@@ -508,9 +676,10 @@ async def stream_agy(
         scope=scope,
         is_new_conversation=is_new,
         item_meta=item_meta,
-        cache_file=cache_file,
         full_text=full_text,
         current_page_text=current_page_text,
+        page_png=page_png,
+        page_num=page_num,
     )
 
     ACTIVE_ABORTS[request_id] = worker.terminate
@@ -534,6 +703,8 @@ async def stream_codex(
     model: str,
     prompt: str,
     conversation_id: str | None,
+    page_png: Path | None,
+    page_num: int | None,
 ) -> AsyncIterator[bytes]:
     codex_bin = find_codex_binary()
     if not codex_bin:
@@ -562,6 +733,8 @@ async def stream_codex(
             "-c",
             'approval_policy="never"',
         ]
+    if page_png and page_png.is_file():
+        cmd.extend(["-i", str(page_png)])
     if model and model != "default":
         cmd.extend(["-m", model])
     cmd.append("-")
@@ -569,7 +742,10 @@ async def stream_codex(
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
 
-    yield sse_pack({"type": "status", "text": "正在连接本机 Codex..."})
+    if page_png:
+        yield sse_pack({"type": "status", "text": f"已附带第 {page_num} 页截图，正在连接本机 Codex..."})
+    else:
+        yield sse_pack({"type": "status", "text": "正在连接本机 Codex..."})
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -680,10 +856,14 @@ async def stream_ollama(
     model: str,
     prompt: str,
     conversation_id: str | None,
+    page_png: Path | None,
 ) -> AsyncIterator[bytes]:
     conv_id = conversation_id or f"ollama-{uuid.uuid4().hex[:10]}"
     history = OLLAMA_SESSIONS.setdefault(conv_id, [])
-    history.append({"role": "user", "content": prompt})
+    msg_obj: dict[str, Any] = {"role": "user", "content": prompt}
+    if page_png and page_png.is_file():
+        msg_obj["images"] = [base64.b64encode(page_png.read_bytes()).decode("ascii")]
+    history.append(msg_obj)
 
     yield sse_pack({"type": "init", "conversation_id": conv_id, "request_id": request_id})
     yield sse_pack({"type": "status", "text": f"正在调用本地 Ollama ({model or 'qwen2.5:3b'})..."})
@@ -724,7 +904,7 @@ async def stream_ollama(
         history.pop()
         yield sse_pack({
             "type": "error",
-            "message": "无法连接本地 Ollama（127.0.0.1:11434）。请先在开始菜单打开 Ollama，或顶部切换到「反重力 (agy)」/「Codex」。",
+            "message": "无法连接本地 Ollama（127.0.0.1:11434）。请先启动 Ollama，或顶部切换到「反重力 (agy)」/「Codex」。",
         })
     except Exception as exc:
         history.pop()
@@ -738,6 +918,7 @@ async def health(request: Request) -> JSONResponse:
             "status": "ok",
             "version": VERSION,
             "warm_agy": STANDBY_WORKER is not None and STANDBY_WORKER.is_alive(),
+            "warm_agy_model": STANDBY_WORKER.model if (STANDBY_WORKER and STANDBY_WORKER.is_alive()) else None,
             "live_agy_sessions": len(AGY_WORKERS),
             "backends": {
                 "agy": find_agy_binary() is not None,
@@ -757,8 +938,19 @@ async def models(request: Request) -> JSONResponse:
             "agy": AGY_MODELS,
             "codex": CODEX_MODELS,
             "ollama": ollama_models,
+            "preferred_agy_model": load_preferred_agy_model(),
         }
     )
+
+
+async def prewarm(request: Request) -> JSONResponse:
+    body = await request.json()
+    model = str(body.get("model") or "").strip()
+    if model and len(model) <= 80 and all(ch.isalnum() or ch in ("-", "_", ".", ":") for ch in model):
+        save_preferred_agy_model(model)
+        asyncio.create_task(prewarm_standby(model))
+        return JSONResponse({"prewarming": model})
+    return JSONResponse({"prewarming": load_preferred_agy_model()})
 
 
 async def chat(request: Request) -> StreamingResponse:
@@ -769,23 +961,38 @@ async def chat(request: Request) -> StreamingResponse:
     scope = body.get("scope") or "paper"
     conversation_id = body.get("conversation_id") or None
     item_meta = body.get("item") or {}
+    include_page_image = bool(body.get("include_page_image"))
     request_id = body.get("request_id") or uuid.uuid4().hex[:12]
 
     if not user_prompt:
         return JSONResponse({"error": "prompt is required"}, status_code=400)
 
-    cache_file: Path | None = None
     full_text = ""
     current_page_text = ""
+    page_png: Path | None = None
+    page_num: int | None = None
+
     if scope == "paper":
+        pdf_path = item_meta.get("pdf_path") or ""
         try:
-            cache_file, full_text, current_page_text = await asyncio.to_thread(
+            _, full_text, current_page_text = await asyncio.to_thread(
                 extract_pdf_to_cache,
-                item_meta.get("pdf_path") or "",
+                pdf_path,
                 item_meta,
             )
         except Exception:
-            cache_file, full_text, current_page_text = None, "", ""
+            full_text, current_page_text = "", ""
+
+        if include_page_image and pdf_path:
+            try:
+                page_png, page_num = await asyncio.to_thread(
+                    render_pdf_page_png,
+                    pdf_path,
+                    item_meta.get("page_index"),
+                    item_meta,
+                )
+            except Exception:
+                page_png, page_num = None, None
 
     if backend == "agy":
         gen = stream_agy(
@@ -795,9 +1002,10 @@ async def chat(request: Request) -> StreamingResponse:
             scope=scope,
             conversation_id=conversation_id,
             item_meta=item_meta,
-            cache_file=cache_file,
             full_text=full_text,
             current_page_text=current_page_text,
+            page_png=page_png,
+            page_num=page_num,
         )
     elif backend == "codex":
         final_prompt = build_prompt(
@@ -806,15 +1014,18 @@ async def chat(request: Request) -> StreamingResponse:
             scope=scope,
             is_new_conversation=(conversation_id is None),
             item_meta=item_meta,
-            cache_file=cache_file,
             full_text=full_text,
             current_page_text=current_page_text,
+            page_png=page_png,
+            page_num=page_num,
         )
         gen = stream_codex(
             request_id=request_id,
             model=model,
             prompt=final_prompt,
             conversation_id=conversation_id,
+            page_png=page_png,
+            page_num=page_num,
         )
     elif backend == "ollama":
         final_prompt = build_prompt(
@@ -823,15 +1034,17 @@ async def chat(request: Request) -> StreamingResponse:
             scope=scope,
             is_new_conversation=(conversation_id is None),
             item_meta=item_meta,
-            cache_file=cache_file,
             full_text=full_text,
             current_page_text=current_page_text,
+            page_png=page_png,
+            page_num=page_num,
         )
         gen = stream_ollama(
             request_id=request_id,
             model=model,
             prompt=final_prompt,
             conversation_id=conversation_id,
+            page_png=page_png,
         )
     else:
         async def bad_backend() -> AsyncIterator[bytes]:
@@ -953,13 +1166,9 @@ async def reset_session(request: Request) -> JSONResponse:
     return JSONResponse({"reset": True})
 
 
-async def updates_json(request: Request) -> JSONResponse:
-    return JSONResponse({"addons": {}})
-
-
 @contextlib.asynccontextmanager
 async def lifespan(_app: Starlette):
-    asyncio.create_task(prewarm_standby(DEFAULT_AGY_MODEL))
+    asyncio.create_task(prewarm_standby(load_preferred_agy_model()))
     try:
         yield
     finally:
@@ -976,23 +1185,18 @@ app = Starlette(
     routes=[
         Route("/api/health", health, methods=["GET"]),
         Route("/api/models", models, methods=["GET"]),
+        Route("/api/prewarm", prewarm, methods=["POST"]),
         Route("/api/chat", chat, methods=["POST"]),
         Route("/api/abort", abort_request, methods=["POST"]),
         Route("/api/reset", reset_session, methods=["POST"]),
         Route("/api/history", get_history, methods=["GET"]),
         Route("/api/history", save_history, methods=["POST"]),
         Route("/api/history", delete_history, methods=["DELETE"]),
-        Route("/api/updates.json", updates_json, methods=["GET"]),
     ],
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(LocalSecurityMiddleware)
 
 
 if __name__ == "__main__":
