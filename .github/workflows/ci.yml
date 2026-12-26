@@ -28,6 +28,15 @@ jobs:
       - name: Check JavaScript syntax
         run: node --check plugin/bootstrap.js
 
+      - name: Install bridge and test dependencies
+        run: python -m pip install pytest -r bridge/requirements.txt
+
+      - name: Test the bridge
+        run: python -m pytest -v
+
+      - name: Test the plugin helpers
+        run: node --test tests/test_bootstrap.mjs
+
       - name: Validate manifest.json and updates.json
         run: |
           python - <<'PY'
