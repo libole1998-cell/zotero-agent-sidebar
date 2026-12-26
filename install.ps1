@@ -16,13 +16,16 @@ $ServerPy = Join-Path $RepoRoot "bridge\server.py"
 Write-Host "[1/4] Creating Python virtual environment in $VenvDir ..." -ForegroundColor Cyan
 if (-not (Test-Path $PythonExe)) {
     python -m venv $VenvDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create Python virtual environment (exit $LASTEXITCODE)." }
 }
 
 Write-Host "[2/4] Installing bridge dependencies ..." -ForegroundColor Cyan
 & $PipExe install -r (Join-Path $RepoRoot "bridge\requirements.txt")
+if ($LASTEXITCODE -ne 0) { throw "Failed to install bridge dependencies (exit $LASTEXITCODE)." }
 
 Write-Host "[3/4] Building Zotero .xpi plugin package ..." -ForegroundColor Cyan
 & $PythonExe (Join-Path $RepoRoot "build_xpi.py")
+if ($LASTEXITCODE -ne 0) { throw "Failed to build Zotero .xpi package (exit $LASTEXITCODE)." }
 
 Write-Host "[4/4] Registering silent background launcher & starting bridge ..." -ForegroundColor Cyan
 $StartupDir = [Environment]::GetFolderPath("Startup")
@@ -45,7 +48,11 @@ try {
     Write-Warning "Bridge is still starting up. Check http://127.0.0.1:23120/api/health in a few seconds."
 }
 
-$XpiFile = Get-ChildItem -Path $RepoRoot -Filter "zotero-agent-sidebar-*.xpi" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$Manifest = Get-Content -Raw -Encoding UTF8 (Join-Path $RepoRoot "plugin\manifest.json") | ConvertFrom-Json
+$ExpectedXpi = Join-Path $RepoRoot "zotero-agent-sidebar-$($Manifest.version).xpi"
+if (-not (Test-Path $ExpectedXpi)) {
+    throw "Expected XPI not found: $ExpectedXpi"
+}
 Write-Host "`nDone! Install the plugin in Zotero:" -ForegroundColor Green
 Write-Host "  Zotero -> Tools -> Plugins -> Gear Icon -> Install Plugin From File..."
-Write-Host "  Select: $($XpiFile.FullName)" -ForegroundColor Yellow
+Write-Host "  Select: $ExpectedXpi" -ForegroundColor Yellow

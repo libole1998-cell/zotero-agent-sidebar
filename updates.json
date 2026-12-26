@@ -11,6 +11,16 @@
               "strict_max_version": "12.*"
             }
           }
+        },
+        {
+          "version": "1.2.0",
+          "update_link": "https://github.com/libole1998-cell/zotero-agent-sidebar/releases/download/v1.2.0/zotero-agent-sidebar-1.2.0.xpi",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "6.999",
+              "strict_max_version": "12.*"
+            }
+          }
         }
       ]
     }

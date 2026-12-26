@@ -10,6 +10,7 @@ bridge/.venv/
 **/__pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
 
 # Built Zotero plugin packages (upload via GitHub Releases instead)
 *.xpi

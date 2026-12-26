@@ -69,6 +69,75 @@ let cachedModels = {
 // Shared user preference across tabs & persisted via Zotero.Prefs
 const PREF_PREFIX = "extensions.zotero.AgentSidebar.";
 
+const DEFAULT_QUICK_PROMPTS = [
+  {
+    label: "📝 总结全文",
+    prompt: "请精炼总结这篇论文的研究背景、核心方法、关键实验/计算结论以及主要创新点。",
+    useVision: false,
+  },
+  {
+    label: "🖼️ 解析本页图表",
+    prompt: "请结合当前页高清截图，详细解读本页中的插图、结构示意图、曲线/云图、公式及表格数据的物理含义与核心结论。",
+    useVision: true,
+  },
+  {
+    label: "📐 核心公式",
+    prompt: "请提取并逐项解释这篇论文中的核心力学/数学模型、公式推导及各参数物理含义。",
+    useVision: false,
+  },
+  {
+    label: "🔬 研究方法",
+    prompt: "请拆解这篇论文采用的研究方法、试验/数值模拟参数设置及验证逻辑。",
+    useVision: false,
+  },
+  {
+    label: "⚖️ 局限与启发",
+    prompt: "请分析这篇论文的局限性、适用边界，并给出可进一步研究的方向建议。",
+    useVision: false,
+  },
+];
+
+const COMPARE_QUICK_PROMPTS = [
+  {
+    label: "📊 生成对比矩阵",
+    prompt: "请对这几篇论文做全面横向对比，输出 Markdown 对比表格（研究对象、核心模型/方法、关键参数、主要结论、创新点与局限性），并在表后给出综合评述。",
+    useVision: false,
+  },
+  {
+    label: "🔬 对比方法与假设",
+    prompt: "请重点对比这几篇论文在理论假设、边界条件、试验或数值模拟方法上的异同与各自适用范围。",
+    useVision: false,
+  },
+  {
+    label: "💡 研究空白与切入点",
+    prompt: "结合这几篇论文的共同局限与结论分歧，提炼 3 条具有 SCI 创新潜力的后续研究切入点。",
+    useVision: false,
+  },
+];
+
+function parseCustomQuickPrompts(rawJson) {
+  if (!rawJson || typeof rawJson !== "string") {
+    return DEFAULT_QUICK_PROMPTS.map((p) => ({ ...p }));
+  }
+  try {
+    const arr = JSON.parse(rawJson);
+    if (!Array.isArray(arr) || !arr.length) {
+      return DEFAULT_QUICK_PROMPTS.map((p) => ({ ...p }));
+    }
+    const cleaned = arr
+      .filter((x) => x && typeof x.label === "string" && typeof x.prompt === "string")
+      .map((x) => ({
+        label: x.label.trim().slice(0, 32),
+        prompt: x.prompt.trim().slice(0, 1500),
+        useVision: Boolean(x.useVision),
+      }))
+      .filter((x) => x.label && x.prompt);
+    return cleaned.length ? cleaned : DEFAULT_QUICK_PROMPTS.map((p) => ({ ...p }));
+  } catch (_) {
+    return DEFAULT_QUICK_PROMPTS.map((p) => ({ ...p }));
+  }
+}
+
 const uiPrefs = {
   backend: "agy",
   modelByBackend: {
@@ -76,7 +145,9 @@ const uiPrefs = {
     codex: "default",
     ollama: "qwen2.5:3b",
   },
-  scope: "paper", // "paper" | "library"
+  scope: "paper", // "paper" | "compare" | "library"
+  customSystemPrompt: "",
+  quickPrompts: DEFAULT_QUICK_PROMPTS.map((p) => ({ ...p })),
 };
 
 let prefsLoaded = false;
@@ -104,7 +175,7 @@ function loadUiPrefs() {
     uiPrefs.backend = savedBackend;
   }
   const savedScope = readStringPref("scope");
-  if (savedScope === "paper" || savedScope === "library") {
+  if (savedScope === "paper" || savedScope === "compare" || savedScope === "library") {
     uiPrefs.scope = savedScope;
   }
   for (const b of ["agy", "codex", "ollama"]) {
@@ -113,6 +184,20 @@ function loadUiPrefs() {
       uiPrefs.modelByBackend[b] = savedModel;
     }
   }
+  uiPrefs.customSystemPrompt = readStringPref("customSystemPrompt");
+  uiPrefs.quickPrompts = parseCustomQuickPrompts(readStringPref("quickPromptsJson"));
+}
+
+function saveQuickPrompts(list) {
+  uiPrefs.quickPrompts = list;
+  writeStringPref("quickPromptsJson", JSON.stringify(list));
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 function triggerPrewarm(win, model) {
@@ -134,6 +219,7 @@ function getSession(sessionKey) {
     sessionStore.set(key, {
       loaded: false,
       loading: false,
+      loadPromise: null,
       conversationIds: { agy: null, codex: null, ollama: null },
       messages: [],
     });
@@ -232,6 +318,76 @@ function injectStyles(doc, rootEl) {
       color: #ffffff;
       border-color: #0284c7;
       font-weight: 600;
+    }
+    .zas-btn-sm {
+      padding: 2px 6px;
+      font-size: 11px;
+    }
+    .zas-settings-panel {
+      display: none;
+      flex-direction: column;
+      gap: 7px;
+      padding: 8px;
+      border-radius: 8px;
+      border: 1px solid rgba(37,99,235,0.28);
+      background: rgba(37,99,235,0.04);
+      font-size: 11.5px;
+    }
+    .zas-settings-panel.visible {
+      display: flex;
+    }
+    .zas-settings-label {
+      font-weight: 600;
+      font-size: 11px;
+      opacity: 0.85;
+      margin-bottom: 2px;
+    }
+    .zas-input {
+      width: 100%;
+      padding: 4px 6px;
+      border-radius: 6px;
+      border: 1px solid rgba(128,128,128,0.35);
+      background: var(--material-background, #ffffff);
+      color: inherit;
+      font-size: 11.5px;
+      box-sizing: border-box;
+    }
+    .zas-prompt-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 120px;
+      overflow-y: auto;
+    }
+    .zas-prompt-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 3px 6px;
+      border-radius: 5px;
+      background: rgba(128,128,128,0.08);
+    }
+    .zas-prompt-item-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+    .zas-chat-tools {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      opacity: 0.88;
+    }
+    .zas-compare-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      width: 100%;
     }
     .zas-status {
       display: inline-flex;
@@ -810,31 +966,48 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-function inlineMarkdownToHtml(text) {
-  const tokens = [];
-  const stash = (html) => {
-    const id = `\u0000T${tokens.length}\u0000`;
-    tokens.push(html);
-    return id;
-  };
+function inlineMarkdownToHtml(text, allowLinks = true) {
+  const str = String(text || "");
+  const pattern = allowLinks
+    ? /`([^`]+)`|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)(?:\\.|[^$\\])+(?<!\s)\$)|\*\*([^*]+)\*\*|\*([^*\n]+)\*/g
+    : /`([^`]+)`|(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)(?:\\.|[^$\\])+(?<!\s)\$)|\*\*([^*]+)\*\*|\*([^*\n]+)\*/g;
 
-  let s = String(text || "");
-  // Protect LaTeX math blocks/inline and inline code before bold/italic transforms
-  s = s.replace(
-    /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)(?:\\.|[^$\\])+(?<!\s)\$)/g,
-    (m) => stash(escapeHtml(m))
-  );
-  s = s.replace(/`([^`]+)`/g, (_, code) => stash(`<code>${escapeHtml(code)}</code>`));
-  s = s.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    (_, label, url) => stash(`<a href="${escapeHtml(url)}">${escapeHtml(label)}</a>`)
-  );
-
-  s = escapeHtml(s);
-  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
-
-  return s.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
+  let out = "";
+  let last = 0;
+  let match;
+  while ((match = pattern.exec(str)) !== null) {
+    if (match.index > last) {
+      out += escapeHtml(str.slice(last, match.index));
+    }
+    if (allowLinks) {
+      if (match[1] !== undefined) {
+        out += `<code>${escapeHtml(match[1])}</code>`;
+      } else if (match[2] !== undefined && match[3] !== undefined) {
+        out += `<a href="${escapeHtml(match[3])}">${inlineMarkdownToHtml(match[2], false)}</a>`;
+      } else if (match[4] !== undefined) {
+        out += escapeHtml(match[4]);
+      } else if (match[5] !== undefined) {
+        out += `<strong>${inlineMarkdownToHtml(match[5], false)}</strong>`;
+      } else if (match[6] !== undefined) {
+        out += `<em>${inlineMarkdownToHtml(match[6], false)}</em>`;
+      }
+    } else {
+      if (match[1] !== undefined) {
+        out += `<code>${escapeHtml(match[1])}</code>`;
+      } else if (match[2] !== undefined) {
+        out += escapeHtml(match[2]);
+      } else if (match[3] !== undefined) {
+        out += `<strong>${inlineMarkdownToHtml(match[3], false)}</strong>`;
+      } else if (match[4] !== undefined) {
+        out += `<em>${inlineMarkdownToHtml(match[4], false)}</em>`;
+      }
+    }
+    last = pattern.lastIndex;
+  }
+  if (last < str.length) {
+    out += escapeHtml(str.slice(last));
+  }
+  return out;
 }
 
 function markdownToRichNoteHtml(title, mdText) {
@@ -1023,6 +1196,148 @@ function markdownToRichNoteHtml(title, mdText) {
   }
   flushAll();
   return out.join("\n");
+}
+
+function formatConversationMarkdown(title, messages) {
+  const valid = (messages || []).filter((m) => m && (m.role === "user" || m.role === "assistant"));
+  const now = new Date();
+  const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
+    now.getDate()
+  ).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(
+    now.getMinutes()
+  ).padStart(2, "0")}`;
+  const lines = [
+    `# ${title || "Zotero AI 助读对话记录"}`,
+    "",
+    `> 导出时间：${stamp} · 共 ${valid.length} 条记录`,
+    "",
+  ];
+  let turn = 0;
+  for (const m of valid) {
+    if (m.role === "user") {
+      turn += 1;
+      lines.push(`## 第 ${turn} 轮提问`);
+      lines.push("");
+      lines.push(String(m.text || "").trim());
+      lines.push("");
+    } else if (m.role === "assistant") {
+      lines.push(`### ${m.metaLabel || "AI 助手"}`);
+      lines.push("");
+      lines.push(String(m.text || "").trim());
+      lines.push("");
+      lines.push("---");
+      lines.push("");
+    }
+  }
+  return lines.join("\n").trim() + "\n";
+}
+
+function buildSessionSummaryNoteHtml(title, messages) {
+  const valid = (messages || []).filter((m) => m && (m.role === "user" || m.role === "assistant"));
+  const mdParts = [];
+  let turn = 0;
+  for (const m of valid) {
+    if (m.role === "user") {
+      turn += 1;
+      mdParts.push(`## 第 ${turn} 轮提问\n\n> ${String(m.text || "").replace(/\n/g, "\n> ")}`);
+    } else if (m.role === "assistant") {
+      mdParts.push(`### ${m.metaLabel || "AI 助手"}\n\n${String(m.text || "").trim()}\n\n---`);
+    }
+  }
+  return markdownToRichNoteHtml(title || "AI 助读对话汇总笔记", mdParts.join("\n\n"));
+}
+
+async function resolveCompareItems(win, fallbackCtx) {
+  const collected = [];
+  const seen = new Set();
+
+  const addItem = async (it) => {
+    if (!it || collected.length >= 6) return;
+    const ctx = await resolveItemContext(it, win);
+    if (!ctx || !ctx.key || seen.has(ctx.key)) return;
+    seen.add(ctx.key);
+    collected.push(ctx);
+  };
+
+  try {
+    const selected =
+      win && win.ZoteroPane && typeof win.ZoteroPane.getSelectedItems === "function"
+        ? win.ZoteroPane.getSelectedItems()
+        : [];
+    if (Array.isArray(selected) && selected.length >= 2) {
+      for (const it of selected) {
+        await addItem(it);
+      }
+    }
+  } catch (e) {
+    Zotero.debug(`[ZoteroAgentSidebar] resolveCompareItems selected err: ${e}`);
+  }
+
+  if (collected.length < 2) {
+    try {
+      const readers = (Zotero.Reader && Zotero.Reader._readers) || [];
+      for (const r of readers) {
+        if (!r || r._isTabClosed || !r.itemID) continue;
+        const att = await Zotero.Items.getAsync(r.itemID);
+        if (att) await addItem(att);
+      }
+    } catch (e) {
+      Zotero.debug(`[ZoteroAgentSidebar] resolveCompareItems readers err: ${e}`);
+    }
+  }
+
+  if (!collected.length && fallbackCtx && fallbackCtx.key) {
+    collected.push(fallbackCtx);
+  }
+  return collected;
+}
+
+async function exportConversationToFile(win, baseTitle, messages) {
+  const md = formatConversationMarkdown(baseTitle, messages);
+  const safeName =
+    String(baseTitle || "zotero-ai-chat")
+      .replace(/[\\/:*?"<>|]/g, "_")
+      .trim()
+      .slice(0, 60) + ".md";
+
+  try {
+    const fp = Components.classes["@mozilla.org/filepicker;1"].createInstance(
+      Components.interfaces.nsIFilePicker
+    );
+    const parentWin = win || Zotero.getMainWindow();
+    fp.init(parentWin, "导出 AI 对话记录为 Markdown", Components.interfaces.nsIFilePicker.modeSave);
+    fp.appendFilter("Markdown 文件 (*.md)", "*.md");
+    fp.defaultExtension = "md";
+    fp.defaultString = safeName;
+
+    const rv = await new Promise((resolve) => fp.open(resolve));
+    if (
+      rv === Components.interfaces.nsIFilePicker.returnOK ||
+      rv === Components.interfaces.nsIFilePicker.returnReplace
+    ) {
+      const targetPath = fp.file.path;
+      if (typeof IOUtils !== "undefined" && typeof IOUtils.writeUTF8 === "function") {
+        await IOUtils.writeUTF8(targetPath, md);
+      } else if (Zotero.File && typeof Zotero.File.putContentsAsync === "function") {
+        await Zotero.File.putContentsAsync(targetPath, md);
+      } else {
+        throw new Error("No file writer available");
+      }
+      return { status: "saved", path: targetPath };
+    }
+    return { status: "cancelled" };
+  } catch (e) {
+    Zotero.debug(`[ZoteroAgentSidebar] exportConversationToFile fallback copy: ${e}`);
+    try {
+      const clipboard = Components.classes[
+        "@mozilla.org/widget/clipboardhelper;1"
+      ].getService(Components.interfaces.nsIClipboardHelper);
+      clipboard.copyString(md);
+      return { status: "copied" };
+    } catch (_) {
+      return { status: "error", error: String(e) };
+    }
+  }
 }
 
 async function resolveItemContext(item, win) {
@@ -1247,21 +1562,115 @@ function createPanelController(body) {
   const modelSel = el(doc, "select", "zas-select");
   const newChatBtn = el(doc, "button", "zas-btn", "新对话");
   newChatBtn.type = "button";
+  const settingsBtn = el(doc, "button", "zas-btn", "⚙️");
+  settingsBtn.type = "button";
+  settingsBtn.title = "设置：桥接地址、自定义系统提示词、快捷词模板与缓存清理";
 
   row1.appendChild(backendSel);
   row1.appendChild(modelSel);
   row1.appendChild(newChatBtn);
+  row1.appendChild(settingsBtn);
   root.appendChild(row1);
+
+  // Collapsible Settings Drawer
+  const settingsPanel = el(doc, "div", "zas-settings-panel");
+
+  const bridgeBlock = el(doc, "div");
+  bridgeBlock.appendChild(el(doc, "div", "zas-settings-label", "本地桥接地址 (Bridge URL)"));
+  const bridgeRow = el(doc, "div", "zas-row");
+  const bridgeUrlInput = el(doc, "input", "zas-input");
+  bridgeUrlInput.type = "text";
+  bridgeUrlInput.value = getBridgeUrl();
+  bridgeUrlInput.style.flex = "1";
+  const saveBridgeBtn = el(doc, "button", "zas-btn zas-btn-sm", "保存重连");
+  saveBridgeBtn.type = "button";
+  bridgeRow.appendChild(bridgeUrlInput);
+  bridgeRow.appendChild(saveBridgeBtn);
+  bridgeBlock.appendChild(bridgeRow);
+  settingsPanel.appendChild(bridgeBlock);
+
+  const sysBlock = el(doc, "div");
+  sysBlock.appendChild(el(doc, "div", "zas-settings-label", "自定义系统提示词（每次新对话自动附加）"));
+  const sysInput = el(doc, "textarea", "zas-input");
+  sysInput.rows = 2;
+  sysInput.placeholder = "例如：请重点分析力学边界条件与参数量纲，给出工程应用建议。";
+  sysInput.value = uiPrefs.customSystemPrompt || "";
+  const sysRow = el(doc, "div", "zas-row");
+  sysRow.style.marginTop = "4px";
+  const saveSysBtn = el(doc, "button", "zas-btn zas-btn-sm", "保存提示词");
+  saveSysBtn.type = "button";
+  const sysHint = el(doc, "span", "zas-hint", "");
+  sysRow.appendChild(saveSysBtn);
+  sysRow.appendChild(sysHint);
+  sysBlock.appendChild(sysInput);
+  sysBlock.appendChild(sysRow);
+  settingsPanel.appendChild(sysBlock);
+
+  const promptBlock = el(doc, "div");
+  const promptHead = el(doc, "div", "zas-row");
+  promptHead.style.justifyContent = "space-between";
+  promptHead.appendChild(el(doc, "div", "zas-settings-label", "自定义快捷提问词"));
+  const resetPromptBtn = el(doc, "button", "zas-btn zas-btn-sm", "恢复默认");
+  resetPromptBtn.type = "button";
+  promptHead.appendChild(resetPromptBtn);
+  promptBlock.appendChild(promptHead);
+  const promptListEl = el(doc, "div", "zas-prompt-list");
+  promptBlock.appendChild(promptListEl);
+
+  const addPromptRow = el(doc, "div", "zas-row");
+  addPromptRow.style.marginTop = "4px";
+  const newPromptLabel = el(doc, "input", "zas-input");
+  newPromptLabel.placeholder = "按钮名 (如: 🔍 找创新点)";
+  newPromptLabel.style.flex = "0 0 110px";
+  const newPromptText = el(doc, "input", "zas-input");
+  newPromptText.placeholder = "快捷提问内容...";
+  newPromptText.style.flex = "1";
+  const newPromptVisionWrap = el(doc, "label", "zas-hint");
+  newPromptVisionWrap.style.display = "inline-flex";
+  newPromptVisionWrap.style.alignItems = "center";
+  newPromptVisionWrap.style.gap = "2px";
+  const newPromptVision = el(doc, "input");
+  newPromptVision.type = "checkbox";
+  newPromptVisionWrap.appendChild(newPromptVision);
+  newPromptVisionWrap.appendChild(doc.createTextNode("看图"));
+  const addPromptBtn = el(doc, "button", "zas-btn zas-btn-sm zas-btn-primary", "添加");
+  addPromptBtn.type = "button";
+  addPromptRow.appendChild(newPromptLabel);
+  addPromptRow.appendChild(newPromptText);
+  addPromptRow.appendChild(newPromptVisionWrap);
+  addPromptRow.appendChild(addPromptBtn);
+  promptBlock.appendChild(addPromptRow);
+  settingsPanel.appendChild(promptBlock);
+
+  const cacheBlock = el(doc, "div");
+  cacheBlock.appendChild(el(doc, "div", "zas-settings-label", "本地缓存管理（不删除聊天历史）"));
+  const cacheRow = el(doc, "div", "zas-row");
+  cacheRow.style.justifyContent = "space-between";
+  const cacheInfoEl = el(doc, "span", "zas-hint", "正在读取缓存占用...");
+  const clearCacheBtn = el(doc, "button", "zas-btn zas-btn-sm", "🧹 清理 PDF 与截图缓存");
+  clearCacheBtn.type = "button";
+  cacheRow.appendChild(cacheInfoEl);
+  cacheRow.appendChild(clearCacheBtn);
+  cacheBlock.appendChild(cacheRow);
+  settingsPanel.appendChild(cacheBlock);
+
+  root.appendChild(settingsPanel);
 
   // Row 2: Scope switcher + Status badge
   const row2 = el(doc, "div", "zas-row");
   const scopeBar = el(doc, "div", "zas-scope-bar");
   scopeBar.style.flex = "1";
-  const btnPaper = el(doc, "button", "zas-scope-btn", "📄 当前论文");
-  const btnLib = el(doc, "button", "zas-scope-btn", "📚 整个文库(MCP)");
+  const btnPaper = el(doc, "button", "zas-scope-btn", "📄 单篇");
+  const btnCompare = el(doc, "button", "zas-scope-btn", "⚖️ 对比");
+  const btnLib = el(doc, "button", "zas-scope-btn", "📚 全库");
   btnPaper.type = "button";
+  btnCompare.type = "button";
   btnLib.type = "button";
+  btnPaper.title = "基于当前选中论文提问";
+  btnCompare.title = "横向对比多篇已选论文或已打开的 PDF 标签页（2～6 篇）";
+  btnLib.title = "通过 Zotero MCP 检索整个文献库";
   scopeBar.appendChild(btnPaper);
+  scopeBar.appendChild(btnCompare);
   scopeBar.appendChild(btnLib);
 
   const statusWrap = el(doc, "span", "zas-status");
@@ -1291,31 +1700,25 @@ function createPanelController(body) {
   quoteBox.appendChild(quoteTextEl);
   root.appendChild(quoteBox);
 
-  // Quick academic prompts
+  // Quick academic prompts (dynamically rendered for paper / compare modes)
   const quickRow = el(doc, "div", "zas-quick-row");
-  const quickPrompts = [
-    ["📝 总结全文", "请精炼总结这篇论文的研究背景、核心方法、关键实验/计算结论以及主要创新点。", false],
-    ["🖼️ 解析本页图表", "请结合当前页高清截图，详细解读本页中的插图、结构示意图、曲线/云图、公式及表格数据的物理含义与核心结论。", true],
-    ["📐 核心公式", "请提取并逐项解释这篇论文中的核心力学/数学模型、公式推导及各参数物理含义。", false],
-    ["🔬 研究方法", "请拆解这篇论文采用的研究方法、试验/数值模拟参数设置及验证逻辑。", false],
-    ["⚖️ 局限与启发", "请分析这篇论文的局限性、适用边界，并给出可进一步研究的方向建议。", false],
-  ];
-  quickPrompts.forEach(([label, promptText, useVision]) => {
-    const chip = el(doc, "button", "zas-chip", label);
-    chip.type = "button";
-    chip.addEventListener("click", () => {
-      if (state.streaming) return;
-      if (useVision && uiPrefs.scope === "library") {
-        uiPrefs.scope = "paper";
-        writeStringPref("scope", "paper");
-        syncScopeUI();
-      }
-      textarea.value = promptText;
-      sendMessage({ forcePageImage: useVision });
-    });
-    quickRow.appendChild(chip);
-  });
   root.appendChild(quickRow);
+
+  // Conversation export / summary toolbar
+  const chatTools = el(doc, "div", "zas-chat-tools");
+  const chatToolsLabel = el(doc, "span", "", "💬 对话记录");
+  const chatToolsBtns = el(doc, "div", "zas-row");
+  const exportMdBtn = el(doc, "button", "zas-btn zas-btn-sm", "📥 导出 MD");
+  exportMdBtn.type = "button";
+  exportMdBtn.title = "将当前完整对话历史导出为 Markdown 文件";
+  const summaryNoteBtn = el(doc, "button", "zas-btn zas-btn-sm", "🗒️ 汇总存笔记");
+  summaryNoteBtn.type = "button";
+  summaryNoteBtn.title = "将当前完整多轮对话汇总保存为一条富文本 Zotero 笔记";
+  chatToolsBtns.appendChild(exportMdBtn);
+  chatToolsBtns.appendChild(summaryNoteBtn);
+  chatTools.appendChild(chatToolsLabel);
+  chatTools.appendChild(chatToolsBtns);
+  root.appendChild(chatTools);
 
   // Messages list
   const messagesEl = el(doc, "div", "zas-messages");
@@ -1326,7 +1729,7 @@ function createPanelController(body) {
   const textarea = el(doc, "textarea", "zas-textarea");
   textarea.placeholder = "向反重力 / Codex 提问（Enter 发送，Shift+Enter 换行）...";
   const footer = el(doc, "div", "zas-footer");
-  const hintEl = el(doc, "span", "zas-hint", "自动保存历史 · 支持划词与看图");
+  const hintEl = el(doc, "span", "zas-hint", "自动保存历史 · 支持划词、看图与多篇对比");
   const actionBtns = el(doc, "div", "zas-row");
   const visionBtn = el(doc, "button", "zas-btn zas-btn-vision", "🖼️ 附当前页图");
   visionBtn.type = "button";
@@ -1346,6 +1749,7 @@ function createPanelController(body) {
   const state = {
     item: null,
     ctx: null,
+    compareItems: [],
     selectedText: "",
     selectedPageIndex: null,
     includePageImage: false,
@@ -1357,6 +1761,70 @@ function createPanelController(body) {
   function syncVisionBtnUI() {
     visionBtn.classList.toggle("active", !!state.includePageImage);
     visionBtn.textContent = state.includePageImage ? "🖼️ 已附本页图 ✓" : "🖼️ 附当前页图";
+    visionBtn.style.display = uiPrefs.scope === "paper" ? "" : "none";
+  }
+
+  function renderQuickPrompts() {
+    quickRow.textContent = "";
+    const activeList =
+      uiPrefs.scope === "compare" ? COMPARE_QUICK_PROMPTS : uiPrefs.quickPrompts;
+    activeList.forEach((item) => {
+      const chip = el(doc, "button", "zas-chip", item.label);
+      chip.type = "button";
+      chip.addEventListener("click", () => {
+        if (state.streaming) return;
+        if (item.useVision && uiPrefs.scope !== "paper") {
+          uiPrefs.scope = "paper";
+          writeStringPref("scope", "paper");
+          syncScopeUI();
+        }
+        textarea.value = item.prompt;
+        sendMessage({ forcePageImage: !!item.useVision });
+      });
+      quickRow.appendChild(chip);
+    });
+  }
+
+  function renderPromptEditor() {
+    promptListEl.textContent = "";
+    uiPrefs.quickPrompts.forEach((item, idx) => {
+      const row = el(doc, "div", "zas-prompt-item");
+      const titleSpan = el(
+        doc,
+        "span",
+        "zas-prompt-item-name",
+        `${item.label}${item.useVision ? " [看图]" : ""}`
+      );
+      titleSpan.title = item.prompt;
+      const delBtn = el(doc, "button", "zas-btn zas-btn-sm", "✕");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", () => {
+        const next = uiPrefs.quickPrompts.filter((_, i) => i !== idx);
+        saveQuickPrompts(next.length ? next : DEFAULT_QUICK_PROMPTS.map((p) => ({ ...p })));
+        renderPromptEditor();
+        renderQuickPrompts();
+      });
+      row.appendChild(titleSpan);
+      row.appendChild(delBtn);
+      promptListEl.appendChild(row);
+    });
+  }
+
+  async function refreshStorageInfo() {
+    try {
+      const resp = await win.fetch(`${getBridgeUrl()}/api/storage`);
+      if (resp.ok) {
+        const s = await resp.json();
+        cacheInfoEl.textContent = `PDF 缓存 ${s.pdf_cache_count} 份 · 截图 ${s.page_image_count} 张 · 历史 ${s.history_count} 份（共 ${formatBytes(s.total_bytes)}）`;
+        return;
+      }
+    } catch (_) {}
+    cacheInfoEl.textContent = "桥接离线，暂无法读取缓存状态";
+  }
+
+  async function refreshCompareItems() {
+    state.compareItems = await resolveCompareItems(win, state.ctx);
+    updateMetaBanner();
   }
 
   function populateModels() {
@@ -1379,13 +1847,41 @@ function createPanelController(body) {
 
   function syncScopeUI() {
     btnPaper.classList.toggle("active", uiPrefs.scope === "paper");
+    btnCompare.classList.toggle("active", uiPrefs.scope === "compare");
     btnLib.classList.toggle("active", uiPrefs.scope === "library");
+    syncVisionBtnUI();
+    renderQuickPrompts();
     updateMetaBanner();
   }
 
   function updateMetaBanner() {
+    paperMetaEl.textContent = "";
     if (uiPrefs.scope === "library") {
       paperMetaEl.textContent = "📚 全库模式：自动通过 Zotero MCP 检索你的整个文献库";
+      return;
+    }
+    if (uiPrefs.scope === "compare") {
+      const wrap = el(doc, "div", "zas-compare-banner");
+      const info = el(doc, "span");
+      if (state.compareItems.length >= 2) {
+        const titles = state.compareItems
+          .map((c, idx) => `[${idx + 1}] ${(c.title || "未命名").slice(0, 18)}`)
+          .join("；");
+        info.textContent = `⚖️ 已匹配 ${state.compareItems.length} 篇论文：${titles}`;
+      } else {
+        info.textContent =
+          "⚖️ 请在文库按 Ctrl/Shift 多选 2～6 篇论文，或同时打开多篇 PDF 标签页后点击刷新";
+      }
+      const refreshBtn = el(doc, "button", "zas-btn zas-btn-sm", "🔄 刷新");
+      refreshBtn.type = "button";
+      refreshBtn.addEventListener("click", async () => {
+        await refreshCompareItems();
+        renderMessages();
+        ensureHistoryLoaded(getActiveSessionKey());
+      });
+      wrap.appendChild(info);
+      wrap.appendChild(refreshBtn);
+      paperMetaEl.appendChild(wrap);
       return;
     }
     if (state.ctx && state.ctx.title) {
@@ -1396,45 +1892,72 @@ function createPanelController(body) {
           : "";
       paperMetaEl.textContent = `📄 ${state.ctx.title}（${pageTag}${hasPdf}）`;
     } else {
-      paperMetaEl.textContent = "当前未选中具体论文（可切换「整个文库」模式提问）";
+      paperMetaEl.textContent = "当前未选中具体论文（可切换「对比」或「全库」模式提问）";
     }
   }
 
   function getActiveSessionKey() {
     if (uiPrefs.scope === "library") return "__library__";
+    if (uiPrefs.scope === "compare") {
+      const keys = state.compareItems
+        .map((c) => c.key)
+        .filter(Boolean)
+        .sort();
+      return keys.length >= 2 ? `__compare__${keys.join("_").slice(0, 36)}` : "__compare__";
+    }
     return (state.ctx && state.ctx.key) || "__default__";
+  }
+
+  function getActiveSessionTitle() {
+    if (uiPrefs.scope === "library") return "Zotero 全库检索对话";
+    if (uiPrefs.scope === "compare") {
+      return `多篇论文对比 (${state.compareItems.length} 篇)`;
+    }
+    return (state.ctx && state.ctx.title) || "Zotero 论文助读对话";
   }
 
   async function ensureHistoryLoaded(sessionKey) {
     const session = getSession(sessionKey);
-    if (session.loaded || session.loading) return;
+    if (session.loaded) return;
+    if (session.loadPromise) {
+      await session.loadPromise;
+      return;
+    }
     session.loading = true;
-    try {
-      const resp = await win.fetch(
-        `${getBridgeUrl()}/api/history?key=${encodeURIComponent(sessionKey)}`
-      );
-      if (resp.ok) {
-        const data = await resp.json();
-        if (!session.messages.length && Array.isArray(data.messages) && data.messages.length) {
-          session.messages = data.messages;
-        }
-        if (data.conversationIds && typeof data.conversationIds === "object") {
-          for (const k of ["agy", "codex", "ollama"]) {
-            if (!session.conversationIds[k] && data.conversationIds[k]) {
-              session.conversationIds[k] = data.conversationIds[k];
+    session.loadPromise = (async () => {
+      try {
+        const resp = await win.fetch(
+          `${getBridgeUrl()}/api/history?key=${encodeURIComponent(sessionKey)}`
+        );
+        if (resp.ok) {
+          const data = await resp.json();
+          if (Array.isArray(data.messages) && data.messages.length) {
+            if (!session.messages.length) {
+              session.messages = data.messages;
+            } else {
+              session.messages = [...data.messages, ...session.messages];
             }
           }
+          if (data.conversationIds && typeof data.conversationIds === "object") {
+            for (const k of ["agy", "codex", "ollama"]) {
+              if (!session.conversationIds[k] && data.conversationIds[k]) {
+                session.conversationIds[k] = data.conversationIds[k];
+              }
+            }
+          }
+          session.loaded = true;
+          if (getActiveSessionKey() === sessionKey && !state.streaming) {
+            renderMessages();
+          }
         }
-        session.loaded = true;
-        if (getActiveSessionKey() === sessionKey && !state.streaming) {
-          renderMessages();
-        }
+      } catch (_) {
+        // Bridge might still be starting up; retry on next render/refresh
+      } finally {
+        session.loading = false;
+        session.loadPromise = null;
       }
-    } catch (_) {
-      // Bridge might still be starting up; retry on next render/refresh
-    } finally {
-      session.loading = false;
-    }
+    })();
+    await session.loadPromise;
   }
 
   function persistSession(sessionKey) {
@@ -1613,9 +2136,13 @@ function createPanelController(body) {
       return;
     }
 
-    // Refresh current item context (including live PDF pageIndex)
+    // Refresh current item context (including live PDF pageIndex or compare list)
     if (state.item) {
       state.ctx = await resolveItemContext(state.item, win);
+    }
+    if (uiPrefs.scope === "compare") {
+      await refreshCompareItems();
+    } else {
       updateMetaBanner();
     }
 
@@ -1624,6 +2151,18 @@ function createPanelController(body) {
     const scope = uiPrefs.scope;
     const sessionKey = getActiveSessionKey();
     const session = getSession(sessionKey);
+
+    // Ensure saved history finishes loading before appending so we never overwrite prior chats
+    await ensureHistoryLoaded(sessionKey);
+
+    if (scope === "compare" && state.compareItems.length < 2) {
+      session.messages.push({
+        role: "error",
+        text: "多篇对比模式至少需要 2 篇论文：请在 Zotero 文库按住 Ctrl/Shift 多选 2～6 篇文献，或同时打开多篇 PDF 标签页后重试。",
+      });
+      renderMessages();
+      return;
+    }
 
     const wantPageImage = Boolean(opts.forcePageImage || state.includePageImage);
     if (wantPageImage && scope === "paper" && !(state.ctx && state.ctx.pdfPath)) {
@@ -1690,6 +2229,7 @@ function createPanelController(body) {
       prompt: promptText,
       scope,
       include_page_image: usePageImage,
+      custom_system_prompt: uiPrefs.customSystemPrompt || "",
       conversation_id: session.conversationIds[backend] || null,
       request_id: requestId,
       item: {
@@ -1701,6 +2241,16 @@ function createPanelController(body) {
         selected_text: state.selectedText || "",
         page_index: effectivePageIndex,
       },
+      items:
+        scope === "compare"
+          ? state.compareItems.map((c) => ({
+              key: c.key || "",
+              title: c.title || "",
+              authors: c.authors || "",
+              year: c.year || "",
+              pdf_path: c.pdfPath || "",
+            }))
+          : [],
     };
 
     // Clear one-shot attachments once submitted
@@ -1820,12 +2370,137 @@ function createPanelController(body) {
     ensureHistoryLoaded(getActiveSessionKey());
   });
 
+  btnCompare.addEventListener("click", async () => {
+    uiPrefs.scope = "compare";
+    writeStringPref("scope", "compare");
+    await refreshCompareItems();
+    syncScopeUI();
+    renderMessages();
+    ensureHistoryLoaded(getActiveSessionKey());
+  });
+
   btnLib.addEventListener("click", () => {
     uiPrefs.scope = "library";
     writeStringPref("scope", "library");
     syncScopeUI();
     renderMessages();
     ensureHistoryLoaded(getActiveSessionKey());
+  });
+
+  settingsBtn.addEventListener("click", () => {
+    const opening = !settingsPanel.classList.contains("visible");
+    settingsPanel.classList.toggle("visible", opening);
+    if (opening) {
+      bridgeUrlInput.value = getBridgeUrl();
+      sysInput.value = uiPrefs.customSystemPrompt || "";
+      renderPromptEditor();
+      refreshStorageInfo();
+    }
+  });
+
+  saveBridgeBtn.addEventListener("click", async () => {
+    const raw = bridgeUrlInput.value.trim().replace(/\/+$/, "");
+    if (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(raw)) {
+      saveBridgeBtn.textContent = "仅限本地地址";
+      win.setTimeout(() => (saveBridgeBtn.textContent = "保存重连"), 1800);
+      return;
+    }
+    writeStringPref("bridgeUrl", raw);
+    saveBridgeBtn.textContent = "重连中...";
+    const ok = await refreshBridgeStatus();
+    saveBridgeBtn.textContent = ok ? "✅ 已连接" : "未连上";
+    refreshStorageInfo();
+    win.setTimeout(() => (saveBridgeBtn.textContent = "保存重连"), 1800);
+  });
+
+  saveSysBtn.addEventListener("click", () => {
+    uiPrefs.customSystemPrompt = sysInput.value.trim();
+    writeStringPref("customSystemPrompt", uiPrefs.customSystemPrompt);
+    sysHint.textContent = "✅ 已保存（下次新对话生效）";
+    win.setTimeout(() => (sysHint.textContent = ""), 2200);
+  });
+
+  addPromptBtn.addEventListener("click", () => {
+    const label = newPromptLabel.value.trim().slice(0, 32);
+    const prompt = newPromptText.value.trim().slice(0, 1500);
+    if (!label || !prompt) return;
+    const next = [
+      ...uiPrefs.quickPrompts,
+      { label, prompt, useVision: !!newPromptVision.checked },
+    ];
+    saveQuickPrompts(next);
+    newPromptLabel.value = "";
+    newPromptText.value = "";
+    newPromptVision.checked = false;
+    renderPromptEditor();
+    renderQuickPrompts();
+  });
+
+  resetPromptBtn.addEventListener("click", () => {
+    saveQuickPrompts(DEFAULT_QUICK_PROMPTS.map((p) => ({ ...p })));
+    renderPromptEditor();
+    renderQuickPrompts();
+  });
+
+  clearCacheBtn.addEventListener("click", async () => {
+    try {
+      const resp = await win.fetch(`${getBridgeUrl()}/api/cache/clear`, {
+        method: "POST",
+      });
+      if (resp.ok) {
+        const res = await resp.json();
+        clearCacheBtn.textContent = `✅ 已清 ${formatBytes(res.freed_bytes)}`;
+        refreshStorageInfo();
+        win.setTimeout(() => (clearCacheBtn.textContent = "🧹 清理 PDF 与截图缓存"), 2200);
+        return;
+      }
+    } catch (_) {}
+    clearCacheBtn.textContent = "清理失败";
+    win.setTimeout(() => (clearCacheBtn.textContent = "🧹 清理 PDF 与截图缓存"), 1800);
+  });
+
+  exportMdBtn.addEventListener("click", async () => {
+    const session = getSession(getActiveSessionKey());
+    const valid = session.messages.filter((m) => m.role === "user" || m.role === "assistant");
+    if (!valid.length) {
+      exportMdBtn.textContent = "暂无记录";
+      win.setTimeout(() => (exportMdBtn.textContent = "📥 导出 MD"), 1500);
+      return;
+    }
+    const res = await exportConversationToFile(win, getActiveSessionTitle(), valid);
+    if (res.status === "saved") {
+      exportMdBtn.textContent = "✅ 已导出";
+    } else if (res.status === "copied") {
+      exportMdBtn.textContent = "✅ 已复制 MD";
+    } else if (res.status === "error") {
+      exportMdBtn.textContent = "导出失败";
+    }
+    win.setTimeout(() => (exportMdBtn.textContent = "📥 导出 MD"), 1800);
+  });
+
+  summaryNoteBtn.addEventListener("click", async () => {
+    const session = getSession(getActiveSessionKey());
+    const valid = session.messages.filter((m) => m.role === "user" || m.role === "assistant");
+    if (!valid.length) {
+      summaryNoteBtn.textContent = "暂无记录";
+      win.setTimeout(() => (summaryNoteBtn.textContent = "🗒️ 汇总存笔记"), 1500);
+      return;
+    }
+    try {
+      const note = new Zotero.Item("note");
+      note.libraryID = (state.ctx && state.ctx.libraryID) || Zotero.Libraries.userLibraryID;
+      if (uiPrefs.scope === "paper" && state.ctx && state.ctx.parentItemID) {
+        note.parentID = state.ctx.parentItemID;
+      }
+      const noteTitle = `AI 助读对话汇总 - ${getActiveSessionTitle()}`;
+      note.setNote(buildSessionSummaryNoteHtml(noteTitle, valid));
+      await note.saveTx();
+      summaryNoteBtn.textContent = "✅ 已汇总存笔记";
+    } catch (e) {
+      summaryNoteBtn.textContent = "保存失败";
+      Zotero.debug(`[ZoteroAgentSidebar] summary note error: ${e}`);
+    }
+    win.setTimeout(() => (summaryNoteBtn.textContent = "🗒️ 汇总存笔记"), 2000);
   });
 
   visionBtn.addEventListener("click", () => {
@@ -1883,10 +2558,29 @@ function createPanelController(body) {
   const controller = {
     body,
     win,
+    matchesReader(reader) {
+      if (!reader) return false;
+      const readerWin = reader._window || null;
+      if (readerWin && win && readerWin !== win) return false;
+      if (reader.itemID && state.item) {
+        if (state.item.id === reader.itemID) return true;
+        if (
+          typeof state.item.getAttachments === "function" &&
+          state.item.getAttachments().includes(reader.itemID)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
     async bindItem(item) {
       state.item = item;
       state.ctx = await resolveItemContext(item, win);
-      updateMetaBanner();
+      if (uiPrefs.scope === "compare") {
+        await refreshCompareItems();
+      } else {
+        updateMetaBanner();
+      }
       if (!state.streaming) {
         renderMessages();
         await ensureHistoryLoaded(getActiveSessionKey());
@@ -1957,13 +2651,26 @@ function handleTextSelectionPopup(event) {
         }
       } catch (_) {}
 
-      let delivered = false;
+      const connected = [];
       for (const panel of Array.from(mountedPanels)) {
         if (!panel.body || !panel.body.isConnected) {
           mountedPanels.delete(panel);
           continue;
         }
-        panel.applySelection(text.trim(), pageIndex, true, customPrompt);
+        connected.push(panel);
+      }
+
+      const readerWin = (reader && reader._window) || Zotero.getMainWindow();
+      const targetPanel =
+        connected.find((p) => typeof p.matchesReader === "function" && p.matchesReader(reader)) ||
+        connected.find((p) => p.win === readerWin && p.body.offsetParent !== null) ||
+        connected.find((p) => p.win === readerWin) ||
+        connected[0] ||
+        null;
+
+      let delivered = false;
+      if (targetPanel) {
+        targetPanel.applySelection(text.trim(), pageIndex, true, customPrompt);
         delivered = true;
       }
 

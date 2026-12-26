@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -35,7 +35,7 @@ from starlette.routing import Route
 
 HOST = "127.0.0.1"
 PORT = 23120
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / "cache"
@@ -88,12 +88,14 @@ ALLOWED_ORIGIN_PREFIXES = (
 
 def is_origin_allowed(origin: str | None) -> bool:
     """
-    Allow only Zotero chrome/resource/extension origins or missing/null Origin
+    Allow only Zotero chrome/resource/extension origins or missing Origin
     (native desktop & CLI clients). Reject http(s):// browser webpage origins
-    to prevent cross-site CSRF from arbitrary web pages.
+    and literal "null" origins (sandboxed iframes) to prevent cross-site CSRF.
     """
-    if not origin or origin == "null":
+    if not origin:
         return True
+    if origin == "null":
+        return False
     lower = origin.lower()
     return lower.startswith(ALLOWED_ORIGIN_PREFIXES)
 
@@ -119,11 +121,39 @@ class LocalSecurityMiddleware(BaseHTTPMiddleware):
         if origin and is_origin_allowed(origin):
             resp.headers["Access-Control-Allow-Origin"] = origin
             resp.headers["Vary"] = "Origin"
-        else:
-            resp.headers["Access-Control-Allow-Origin"] = "null"
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
         resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
         return resp
+
+
+async def parse_json_object(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    try:
+        data = await request.json()
+    except Exception:
+        return None, JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+    if not isinstance(data, dict):
+        return None, JSONResponse({"error": "JSON body must be an object"}, status_code=400)
+    return data, None
+
+
+async def _drain_stream_lines(
+    stream: asyncio.StreamReader | None,
+    buf: deque[str],
+) -> None:
+    if stream is None:
+        return
+    try:
+        while True:
+            raw = await stream.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line:
+                buf.append(line)
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        pass
 
 
 def load_preferred_agy_model() -> str:
@@ -190,6 +220,8 @@ class PersistentAgyWorker:
         self.model = model
         self.resume_conversation_id = resume_conversation_id
         self.proc: asyncio.subprocess.Process | None = None
+        self.stderr_lines: deque[str] = deque(maxlen=200)
+        self._stderr_task: asyncio.Task[None] | None = None
         self.conversation_id: str | None = resume_conversation_id
         self.lock = asyncio.Lock()
         self.created_at = time.monotonic()
@@ -235,13 +267,15 @@ class PersistentAgyWorker:
             env=env,
             creationflags=CREATE_NO_WINDOW,
         )
+        self.stderr_lines.clear()
+        self._stderr_task = asyncio.create_task(_drain_stream_lines(self.proc.stderr, self.stderr_lines))
         assert self.proc.stdout is not None
         while True:
             raw_line = await asyncio.wait_for(self.proc.stdout.readline(), timeout=30.0)
             if not raw_line:
-                err_txt = ""
-                if self.proc.stderr:
-                    err_txt = (await self.proc.stderr.read()).decode("utf-8", errors="replace").strip()
+                if self._stderr_task:
+                    await asyncio.gather(self._stderr_task, return_exceptions=True)
+                err_txt = "\n".join(self.stderr_lines).strip()
                 raise RuntimeError(err_txt or "agy 常驻进程启动失败。")
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line.startswith("{"):
@@ -257,7 +291,9 @@ class PersistentAgyWorker:
 
     async def terminate(self) -> None:
         proc = self.proc
+        stderr_task = self._stderr_task
         self.proc = None
+        self._stderr_task = None
         self.ready = False
         if proc and proc.returncode is None:
             try:
@@ -273,6 +309,9 @@ class PersistentAgyWorker:
                     proc.kill()
                 except Exception:
                     pass
+        if stderr_task and not stderr_task.done():
+            stderr_task.cancel()
+            await asyncio.gather(stderr_task, return_exceptions=True)
 
     async def run_turn(self, prompt: str) -> AsyncIterator[dict[str, Any]]:
         self.last_used = time.monotonic()
@@ -298,9 +337,9 @@ class PersistentAgyWorker:
             raw_line = await self.proc.stdout.readline()
             if not raw_line:
                 if not emitted_chunks and not had_error:
-                    err_txt = ""
-                    if self.proc.stderr:
-                        err_txt = (await self.proc.stderr.read()).decode("utf-8", errors="replace").strip()
+                    if self._stderr_task:
+                        await asyncio.gather(self._stderr_task, return_exceptions=True)
+                    err_txt = "\n".join(self.stderr_lines).strip()
                     yield {
                         "type": "error",
                         "message": err_txt or "反重力进程意外断开，请重试。",
@@ -568,6 +607,8 @@ def build_prompt(
     current_page_text: str,
     page_png: Path | None = None,
     page_num: int | None = None,
+    custom_system_prompt: str = "",
+    compare_docs: list[dict[str, Any]] | None = None,
 ) -> str:
     title = item_meta.get("title") or ""
     authors = item_meta.get("authors") or ""
@@ -575,6 +616,7 @@ def build_prompt(
     item_key = item_meta.get("key") or ""
     selected_text = (item_meta.get("selected_text") or "").strip()
     page_index = item_meta.get("page_index")
+    custom_sys = (custom_system_prompt or "").strip()[:2000]
 
     parts: list[str] = []
 
@@ -584,10 +626,44 @@ def build_prompt(
                 "你现在作为 Zotero 学术科研助手运行在用户的 Zotero 侧边栏中。请默认使用简体中文回答，公式使用标准 LaTeX（行内 `$...$`，独立公式 `$$...$$`），准确引用文献标题和作者年份。\n"
                 "用户选择了【检索整个 Zotero 文库】模式：请优先调用已连接的 zotero MCP 工具查询用户真实文献库后再作答，不要编造文献。"
             )
+            if custom_sys:
+                parts.append(f"【用户自定义指令】\n{custom_sys}")
             if title:
                 parts.append(f"当前用户正在浏览的文献参考：{title}（{authors}, {year}, Key: {item_key}）。")
         if selected_text:
             parts.append(f"用户当前划选的原文片段：\n> {selected_text}")
+        parts.append(f"用户问题：\n{user_prompt}")
+        return "\n\n".join(parts)
+
+    if scope == "compare":
+        docs = compare_docs or []
+        if is_new_conversation:
+            parts.append(
+                "你是 Zotero 多篇学术文献横向对比与综述专家。请默认使用简体中文回答，优先以结构化 Markdown 对比表格结合要点综述呈现各篇论文在研究对象、核心方法/模型、关键参数、实验或数值结论、创新点与局限性上的异同；公式严格使用标准 LaTeX（行内 `$...$`，独立块级 `$$...$$`），明确标注 `[论文 1]`、`[论文 2]` 等来源，严禁编造原文未出现的数据。"
+            )
+            if custom_sys:
+                parts.append(f"【用户自定义指令】\n{custom_sys}")
+            if docs:
+                total_budget = 60000 if backend in ("agy", "codex") else 12000
+                per_paper = max(2000, total_budget // len(docs))
+                paper_blocks: list[str] = []
+                for idx, d in enumerate(docs, start=1):
+                    d_title = d.get("title") or f"论文 {idx}"
+                    d_authors = d.get("authors") or "未知"
+                    d_year = d.get("year") or "未知"
+                    d_text = (d.get("text") or "").strip()
+                    if d_text:
+                        body_snippet = d_text[:per_paper]
+                    else:
+                        body_snippet = "（该条目无本地 PDF 全文，仅提供上述题录元数据）"
+                    paper_blocks.append(
+                        f'<paper index="{idx}" title="{d_title}" authors="{d_authors}" year="{d_year}">\n'
+                        f"{body_snippet}\n"
+                        f"</paper>"
+                    )
+                parts.append(f"本次参与横向对比的 {len(docs)} 篇论文如下：\n\n" + "\n\n".join(paper_blocks))
+        if selected_text:
+            parts.append(f"用户附带引用的原文片段：\n> {selected_text}")
         parts.append(f"用户问题：\n{user_prompt}")
         return "\n\n".join(parts)
 
@@ -600,6 +676,8 @@ def build_prompt(
             parts.append(
                 "你是 Zotero 论文助读专家，请直接基于下面提供的论文原文用简体中文作答，不需要调用外部文件工具。数学公式请使用标准 LaTeX（行内 `$...$`，独立块级 `$$...$$`），不要编造原文未出现的数据。"
             )
+        if custom_sys:
+            parts.append(f"【用户自定义指令】\n{custom_sys}")
         if title:
             parts.append(
                 f"论文信息：{title}（作者：{authors or '未知'}；年份：{year or '未知'}）"
@@ -657,10 +735,14 @@ async def stream_agy(
     current_page_text: str,
     page_png: Path | None,
     page_num: int | None,
+    custom_system_prompt: str = "",
+    compare_docs: list[dict[str, Any]] | None = None,
 ) -> AsyncIterator[bytes]:
     target_model = model or load_preferred_agy_model()
     if page_png:
         yield sse_pack({"type": "status", "text": f"已截取第 {page_num} 页高清图，正在连接反重力 ({target_model})..."})
+    elif scope == "compare" and compare_docs:
+        yield sse_pack({"type": "status", "text": f"已载入 {len(compare_docs)} 篇论文，正在连接反重力 ({target_model})..."})
     else:
         yield sse_pack({"type": "status", "text": f"正在连接反重力 ({target_model})..."})
 
@@ -680,6 +762,8 @@ async def stream_agy(
         current_page_text=current_page_text,
         page_png=page_png,
         page_num=page_num,
+        custom_system_prompt=custom_system_prompt,
+        compare_docs=compare_docs,
     )
 
     ACTIVE_ABORTS[request_id] = worker.terminate
@@ -769,6 +853,8 @@ async def stream_codex(
     conv_id = conversation_id
     emitted_chunks: list[str] = []
     last_error: str | None = None
+    stderr_lines: deque[str] = deque(maxlen=200)
+    stderr_task = asyncio.create_task(_drain_stream_lines(proc.stderr, stderr_lines))
 
     try:
         assert proc.stdin is not None
@@ -825,12 +911,11 @@ async def stream_codex(
                 last_error = err.get("message") or last_error or "Codex 执行失败"
 
         await proc.wait()
+        await asyncio.gather(stderr_task, return_exceptions=True)
         if last_error and not emitted_chunks:
             yield sse_pack({"type": "error", "message": last_error})
         elif proc.returncode != 0 and not emitted_chunks:
-            stderr_text = ""
-            if proc.stderr:
-                stderr_text = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()
+            stderr_text = "\n".join(stderr_lines).strip()
             yield sse_pack({
                 "type": "error",
                 "message": stderr_text or f"Codex 退出异常（代码 {proc.returncode}）。",
@@ -848,6 +933,9 @@ async def stream_codex(
                 proc.terminate()
             except Exception:
                 pass
+        if not stderr_task.done():
+            stderr_task.cancel()
+            await asyncio.gather(stderr_task, return_exceptions=True)
 
 
 async def stream_ollama(
@@ -944,8 +1032,13 @@ async def models(request: Request) -> JSONResponse:
 
 
 async def prewarm(request: Request) -> JSONResponse:
-    body = await request.json()
-    model = str(body.get("model") or "").strip()
+    body, err = await parse_json_object(request)
+    if err:
+        return err
+    raw_model = body.get("model")
+    if raw_model is not None and not isinstance(raw_model, str):
+        return JSONResponse({"error": "model must be a string"}, status_code=400)
+    model = (raw_model or "").strip()
     if model and len(model) <= 80 and all(ch.isalnum() or ch in ("-", "_", ".", ":") for ch in model):
         save_preferred_agy_model(model)
         asyncio.create_task(prewarm_standby(model))
@@ -953,26 +1046,78 @@ async def prewarm(request: Request) -> JSONResponse:
     return JSONResponse({"prewarming": load_preferred_agy_model()})
 
 
-async def chat(request: Request) -> StreamingResponse:
-    body = await request.json()
-    backend = body.get("backend") or "agy"
-    model = body.get("model") or ""
-    user_prompt = (body.get("prompt") or "").strip()
-    scope = body.get("scope") or "paper"
-    conversation_id = body.get("conversation_id") or None
-    item_meta = body.get("item") or {}
-    include_page_image = bool(body.get("include_page_image"))
-    request_id = body.get("request_id") or uuid.uuid4().hex[:12]
+async def chat(request: Request) -> Response:
+    body, err = await parse_json_object(request)
+    if err:
+        return err
 
+    raw_prompt = body.get("prompt")
+    if raw_prompt is not None and not isinstance(raw_prompt, str):
+        return JSONResponse({"error": "prompt must be a string"}, status_code=400)
+    user_prompt = (raw_prompt or "").strip()
     if not user_prompt:
         return JSONResponse({"error": "prompt is required"}, status_code=400)
+
+    backend = body.get("backend") if body.get("backend") is not None else "agy"
+    model = body.get("model") if body.get("model") is not None else ""
+    scope = body.get("scope") if body.get("scope") is not None else "paper"
+    conversation_id = body.get("conversation_id")
+    item_meta = body.get("item") if body.get("item") is not None else {}
+    raw_items = body.get("items") if body.get("items") is not None else []
+    raw_sys = body.get("custom_system_prompt") if body.get("custom_system_prompt") is not None else ""
+    raw_req_id = body.get("request_id")
+
+    if not isinstance(backend, str) or not isinstance(model, str) or not isinstance(scope, str):
+        return JSONResponse({"error": "backend, model, and scope must be strings"}, status_code=400)
+    if conversation_id is not None and not isinstance(conversation_id, str):
+        return JSONResponse({"error": "conversation_id must be a string or null"}, status_code=400)
+    if not isinstance(item_meta, dict):
+        return JSONResponse({"error": "item must be an object"}, status_code=400)
+    if not isinstance(raw_items, list):
+        return JSONResponse({"error": "items must be a list"}, status_code=400)
+    if not isinstance(raw_sys, str):
+        return JSONResponse({"error": "custom_system_prompt must be a string"}, status_code=400)
+    if raw_req_id is not None and not isinstance(raw_req_id, str):
+        return JSONResponse({"error": "request_id must be a string"}, status_code=400)
+
+    backend = backend or "agy"
+    scope = scope or "paper"
+    conversation_id = conversation_id or None
+    custom_system_prompt = raw_sys.strip()
+    include_page_image = bool(body.get("include_page_image"))
+    request_id = raw_req_id or uuid.uuid4().hex[:12]
 
     full_text = ""
     current_page_text = ""
     page_png: Path | None = None
     page_num: int | None = None
+    compare_docs: list[dict[str, Any]] = []
 
-    if scope == "paper":
+    if scope == "compare" and isinstance(raw_items, list):
+        for entry in raw_items[:6]:
+            if not isinstance(entry, dict):
+                continue
+            pdf_path = entry.get("pdf_path") or ""
+            extracted = ""
+            if pdf_path:
+                try:
+                    _, extracted, _ = await asyncio.to_thread(
+                        extract_pdf_to_cache,
+                        pdf_path,
+                        entry,
+                    )
+                except Exception:
+                    extracted = ""
+            compare_docs.append(
+                {
+                    "key": entry.get("key") or "",
+                    "title": entry.get("title") or "",
+                    "authors": entry.get("authors") or "",
+                    "year": entry.get("year") or "",
+                    "text": extracted,
+                }
+            )
+    elif scope == "paper":
         pdf_path = item_meta.get("pdf_path") or ""
         try:
             _, full_text, current_page_text = await asyncio.to_thread(
@@ -1006,6 +1151,8 @@ async def chat(request: Request) -> StreamingResponse:
             current_page_text=current_page_text,
             page_png=page_png,
             page_num=page_num,
+            custom_system_prompt=custom_system_prompt,
+            compare_docs=compare_docs,
         )
     elif backend == "codex":
         final_prompt = build_prompt(
@@ -1018,6 +1165,8 @@ async def chat(request: Request) -> StreamingResponse:
             current_page_text=current_page_text,
             page_png=page_png,
             page_num=page_num,
+            custom_system_prompt=custom_system_prompt,
+            compare_docs=compare_docs,
         )
         gen = stream_codex(
             request_id=request_id,
@@ -1028,16 +1177,21 @@ async def chat(request: Request) -> StreamingResponse:
             page_num=page_num,
         )
     elif backend == "ollama":
+        # In-memory OLLAMA_SESSIONS resets on bridge restart; treat missing session
+        # as a fresh conversation so PDF / compare context is re-injected cleanly.
+        is_new_ollama = (not conversation_id) or (conversation_id not in OLLAMA_SESSIONS)
         final_prompt = build_prompt(
             backend="ollama",
             user_prompt=user_prompt,
             scope=scope,
-            is_new_conversation=(conversation_id is None),
+            is_new_conversation=is_new_ollama,
             item_meta=item_meta,
             full_text=full_text,
             current_page_text=current_page_text,
             page_png=page_png,
             page_num=page_num,
+            custom_system_prompt=custom_system_prompt,
+            compare_docs=compare_docs,
         )
         gen = stream_ollama(
             request_id=request_id,
@@ -1063,8 +1217,12 @@ async def chat(request: Request) -> StreamingResponse:
 
 
 async def abort_request(request: Request) -> JSONResponse:
-    body = await request.json()
+    body, err = await parse_json_object(request)
+    if err:
+        return err
     request_id = body.get("request_id") or ""
+    if not isinstance(request_id, str):
+        return JSONResponse({"error": "request_id must be a string"}, status_code=400)
     fn = ACTIVE_ABORTS.get(request_id)
     if fn:
         try:
@@ -1110,15 +1268,26 @@ async def get_history(request: Request) -> JSONResponse:
 
 
 async def save_history(request: Request) -> JSONResponse:
-    body = await request.json()
-    key = body.get("key") or "__default__"
+    body, err = await parse_json_object(request)
+    if err:
+        return err
+    key = body.get("key") if body.get("key") is not None else "__default__"
+    if not isinstance(key, str):
+        return JSONResponse({"error": "key must be a string"}, status_code=400)
+    key = key or "__default__"
+    raw_cids = body.get("conversationIds")
+    if raw_cids is not None and not isinstance(raw_cids, dict):
+        return JSONResponse({"error": "conversationIds must be an object"}, status_code=400)
+    raw_msgs = body.get("messages")
+    if raw_msgs is not None and not isinstance(raw_msgs, list):
+        return JSONResponse({"error": "messages must be a list"}, status_code=400)
+
     path = history_file_path(key)
     payload = {
         "key": key,
         "updatedAt": int(time.time()),
-        "conversationIds": body.get("conversationIds")
-        or {"agy": None, "codex": None, "ollama": None},
-        "messages": (body.get("messages") or [])[-120:],
+        "conversationIds": raw_cids or {"agy": None, "codex": None, "ollama": None},
+        "messages": (raw_msgs or [])[-120:],
     }
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1156,14 +1325,74 @@ async def delete_history(request: Request) -> JSONResponse:
 
 
 async def reset_session(request: Request) -> JSONResponse:
-    body = await request.json()
+    body, err = await parse_json_object(request)
+    if err:
+        return err
     conv_id = body.get("conversation_id") or ""
+    if not isinstance(conv_id, str):
+        return JSONResponse({"error": "conversation_id must be a string"}, status_code=400)
     if conv_id and conv_id in AGY_WORKERS:
         worker = AGY_WORKERS.pop(conv_id)
         await worker.terminate()
     if conv_id and conv_id in OLLAMA_SESSIONS:
         OLLAMA_SESSIONS.pop(conv_id, None)
     return JSONResponse({"reset": True})
+
+
+async def get_storage(request: Request) -> JSONResponse:
+    pdf_files = list(CACHE_DIR.glob("*.md")) if CACHE_DIR.is_dir() else []
+    img_files = list(PAGE_IMG_DIR.glob("*.png")) if PAGE_IMG_DIR.is_dir() else []
+    hist_files = list(HISTORY_DIR.glob("*.json")) if HISTORY_DIR.is_dir() else []
+
+    pdf_bytes = sum(p.stat().st_size for p in pdf_files if p.is_file())
+    img_bytes = sum(p.stat().st_size for p in img_files if p.is_file())
+    hist_bytes = sum(p.stat().st_size for p in hist_files if p.is_file())
+
+    return JSONResponse(
+        {
+            "pdf_cache_count": len(pdf_files),
+            "pdf_cache_bytes": pdf_bytes,
+            "page_image_count": len(img_files),
+            "page_image_bytes": img_bytes,
+            "history_count": len(hist_files),
+            "history_bytes": hist_bytes,
+            "total_bytes": pdf_bytes + img_bytes + hist_bytes,
+        }
+    )
+
+
+async def clear_cache(request: Request) -> JSONResponse:
+    cleared_pdfs = 0
+    cleared_imgs = 0
+    freed_bytes = 0
+
+    if CACHE_DIR.is_dir():
+        for p in CACHE_DIR.glob("*.md"):
+            if p.is_file():
+                try:
+                    freed_bytes += p.stat().st_size
+                    p.unlink()
+                    cleared_pdfs += 1
+                except Exception:
+                    pass
+
+    if PAGE_IMG_DIR.is_dir():
+        for p in PAGE_IMG_DIR.glob("*.png"):
+            if p.is_file():
+                try:
+                    freed_bytes += p.stat().st_size
+                    p.unlink()
+                    cleared_imgs += 1
+                except Exception:
+                    pass
+
+    return JSONResponse(
+        {
+            "cleared_pdf_caches": cleared_pdfs,
+            "cleared_page_images": cleared_imgs,
+            "freed_bytes": freed_bytes,
+        }
+    )
 
 
 @contextlib.asynccontextmanager
@@ -1192,6 +1421,8 @@ app = Starlette(
         Route("/api/history", get_history, methods=["GET"]),
         Route("/api/history", save_history, methods=["POST"]),
         Route("/api/history", delete_history, methods=["DELETE"]),
+        Route("/api/storage", get_storage, methods=["GET"]),
+        Route("/api/cache/clear", clear_cache, methods=["POST"]),
     ],
     lifespan=lifespan,
 )

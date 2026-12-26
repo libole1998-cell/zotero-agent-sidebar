@@ -46,8 +46,9 @@ def client(server):
         ({"Host": "127.0.0.1:9999"}, "Forbidden host"),
         ({"Origin": "http://localhost:23120"}, "Forbidden cross-site origin"),
         ({"Origin": "https://example.org"}, "Forbidden cross-site origin"),
+        ({"Origin": "null"}, "Forbidden cross-site origin"),
     ],
-    ids=["untrusted-host", "wrong-port", "http-origin", "https-origin"],
+    ids=["untrusted-host", "wrong-port", "http-origin", "https-origin", "null-origin"],
 )
 @pytest.mark.parametrize("method", ["GET", "OPTIONS"])
 def test_security_rejects_untrusted_requests(client, server, method, headers, reason):
@@ -66,8 +67,6 @@ def test_security_rejects_untrusted_requests(client, server, method, headers, re
         ("[::1]:23120", "resource://zotero"),
         ("localhost", "moz-extension://test-addon"),
         ("127.0.0.1", "file://"),
-        # The current policy also accepts a literal null origin.
-        ("127.0.0.1:23120", "null"),
     ],
 )
 def test_security_allows_configured_hosts_and_origins(client, host, origin):
@@ -76,9 +75,11 @@ def test_security_allows_configured_hosts_and_origins(client, host, origin):
         headers["Origin"] = origin
     response = client.get("/api/health", headers=headers)
     assert response.status_code == 200
-    assert response.headers["access-control-allow-origin"] == (origin or "null")
     if origin:
+        assert response.headers["access-control-allow-origin"] == origin
         assert "Origin" in response.headers["vary"]
+    else:
+        assert "access-control-allow-origin" not in response.headers
 
 
 def test_security_preflight(client):
@@ -393,3 +394,113 @@ def test_chat_passes_paper_and_image_to_backend(client, server, pdf, monkeypatch
         "type": "done",
         "full_text": "Test answer",
     }
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "raw_body"),
+    [
+        ("/api/chat", b"not-json"),
+        ("/api/chat", b"[]"),
+        ("/api/chat", b'{"prompt": 123}'),
+        ("/api/chat", b'{"prompt": "hi", "item": "bad"}'),
+        ("/api/chat", b'{"prompt": "hi", "items": "bad"}'),
+        ("/api/prewarm", b'{"model": 123}'),
+        ("/api/history", b'{"key": "K1", "messages": "bad"}'),
+        ("/api/abort", b'{"request_id": 99}'),
+        ("/api/reset", b'{"conversation_id": 99}'),
+    ],
+)
+def test_endpoints_return_400_on_malformed_json_or_types(client, endpoint, raw_body):
+    response = client.post(
+        endpoint, content=raw_body, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 400
+    assert "error" in response.json()
+
+
+def test_ollama_reinjects_pdf_context_when_session_missing_after_restart(
+    client, server, pdf, monkeypatch
+):
+    captured = {}
+
+    async def fake_ollama(**kwargs):
+        captured.update(kwargs)
+        yield server.sse_pack({"type": "done", "full_text": "Recovered"})
+
+    monkeypatch.setattr(server, "stream_ollama", fake_ollama)
+    response = client.post(
+        "/api/chat",
+        json={
+            "backend": "ollama",
+            "prompt": "Summarize",
+            "conversation_id": "ollama-stale-from-before-restart",
+            "item": {"title": "Study", "pdf_path": pdf},
+        },
+    )
+    assert response.status_code == 200
+    assert "<paper_text>" in captured["prompt"]
+    assert "First page" in captured["prompt"]
+
+
+def test_compare_scope_and_custom_system_prompt(client, server, pdf, tmp_path, monkeypatch):
+    pdf2 = tmp_path / "Second.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((12, 30), "Second paper core equation")
+        doc.save(str(pdf2))
+
+    captured = {}
+
+    async def fake_codex(**kwargs):
+        captured.update(kwargs)
+        yield server.sse_pack({"type": "done", "full_text": "Compared"})
+
+    monkeypatch.setattr(server, "stream_codex", fake_codex)
+    response = client.post(
+        "/api/chat",
+        json={
+            "backend": "codex",
+            "scope": "compare",
+            "prompt": "Compare both",
+            "custom_system_prompt": "Focus on boundary conditions",
+            "items": [
+                {"key": "P1", "title": "Paper One", "authors": "Alice", "year": "2024", "pdf_path": pdf},
+                {"key": "P2", "title": "Paper Two", "authors": "Bob", "year": "2025", "pdf_path": str(pdf2)},
+                {"key": "P3", "title": "Metadata Only", "authors": "Carol", "year": "2023", "pdf_path": ""},
+            ],
+        },
+    )
+    assert response.status_code == 200
+    prompt = captured["prompt"]
+    assert "Focus on boundary conditions" in prompt
+    assert 'index="1" title="Paper One"' in prompt
+    assert "First page" in prompt
+    assert 'index="2" title="Paper Two"' in prompt
+    assert "Second paper core equation" in prompt
+    assert 'index="3" title="Metadata Only"' in prompt
+    assert "无本地 PDF 全文" in prompt
+
+
+def test_storage_and_clear_cache_preserves_history(client, server, pdf):
+    server.extract_pdf_to_cache(pdf, {"key": "K1", "title": "T1"})
+    server.render_pdf_page_png(pdf, 0, {"key": "K1"})
+    client.post("/api/history", json={"key": "K1", "messages": [{"role": "user", "text": "hi"}]})
+
+    before = client.get("/api/storage").json()
+    assert before["pdf_cache_count"] == 1
+    assert before["page_image_count"] == 1
+    assert before["history_count"] == 1
+    assert before["total_bytes"] > 0
+
+    cleared = client.post("/api/cache/clear").json()
+    assert cleared["cleared_pdf_caches"] == 1
+    assert cleared["cleared_page_images"] == 1
+    assert cleared["freed_bytes"] > 0
+
+    after = client.get("/api/storage").json()
+    assert after["pdf_cache_count"] == 0
+    assert after["page_image_count"] == 0
+    assert after["history_count"] == 1
+    assert client.get("/api/history", params={"key": "K1"}).json()["messages"] == [
+        {"role": "user", "text": "hi"}
+    ]
